@@ -52,6 +52,70 @@ fn run_powershell(command: &str) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+#[cfg(has_embedded_wintun)]
+const EMBEDDED_WINTUN_DLL: &[u8] = include_bytes!("../../assets/wintun/amd64/wintun.dll");
+
+#[cfg(has_embedded_wintun)]
+fn load_embedded_wintun() -> io::Result<wintun::Wintun> {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join("tiny-vpn");
+    std::fs::create_dir_all(&dir)?;
+    let dll_path = dir.join("wintun-0.14.dll");
+
+    let need_write = match std::fs::read(&dll_path) {
+        Ok(existing) => {
+            if existing.len() != EMBEDDED_WINTUN_DLL.len() {
+                true
+            } else {
+                let existing_hash = Sha256::digest(&existing);
+                let embedded_hash = Sha256::digest(EMBEDDED_WINTUN_DLL);
+                existing_hash != embedded_hash
+            }
+        }
+        Err(_) => true,
+    };
+
+    if need_write {
+        std::fs::write(&dll_path, EMBEDDED_WINTUN_DLL)?;
+    }
+
+    unsafe { wintun::load_from_path(&dll_path) }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::Other,
+            format!("Failed to load embedded wintun.dll from {}: {e}", dll_path.display()),
+        )
+    })
+}
+
+fn load_wintun() -> io::Result<wintun::Wintun> {
+    // 1. Explicit WINTUN_DLL_PATH env var (if set)
+    if let Ok(path) = std::env::var("WINTUN_DLL_PATH") {
+        return unsafe { wintun::load_from_path(&path) }.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Failed to load WINTUN_DLL_PATH='{path}': {e}"),
+            )
+        });
+    }
+
+    // 2. Embedded wintun.dll (if compiled with has_embedded_wintun)
+    #[cfg(has_embedded_wintun)]
+    {
+        match load_embedded_wintun() {
+            Ok(w) => return Ok(w),
+            Err(e) => eprintln!("Warning: Failed to load embedded wintun.dll: {e}. Falling back to system path..."),
+        }
+    }
+
+    // 3. Existing fallback (wintun.dll next to exe / current dir / system PATH via wintun::load())
+    unsafe { wintun::load() }.map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Failed to load wintun.dll (try setting WINTUN_DLL_PATH): {e}"),
+        )
+    })
+}
+
 pub fn create_raw_device(
     name: &str,
     address: (u8, u8, u8, u8),
@@ -59,13 +123,7 @@ pub fn create_raw_device(
     mtu: u16,
 ) -> io::Result<Device> {
     validate_interface_name(name)?;
-    let wintun = if let Ok(path) = std::env::var("WINTUN_DLL_PATH") {
-        unsafe { wintun::load_from_path(&path) }
-            .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("Failed to load WINTUN_DLL_PATH='{path}': {e}")))?
-    } else {
-        unsafe { wintun::load() }
-            .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("Failed to load wintun.dll (try setting WINTUN_DLL_PATH): {e}")))?
-    };
+    let wintun = load_wintun()?;
     
     let adapter = match wintun::Adapter::open(&wintun, name) {
         Ok(a) => a,
