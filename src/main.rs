@@ -55,16 +55,26 @@ fn run_udp_server(program: &str, args: &[String], mode: &str) -> std::io::Result
     let tunnel_settings = config::load_tunnel_settings(&config_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
     let address_plan = tun::TunnelAddressPlan::from_topology(&tunnel_settings.topology);
+    let (ca, cb, cc, cd) = address_plan.client_address;
+    let (sa, sb, sc, sd) = address_plan.server_address;
+    let (ma, mb, mc, md) = tun::VPN_TUN_NETMASK;
+    let tunnel_config = tinyvpn::protocol::TunnelConfig {
+        client_ip: [ca, cb, cc, cd],
+        server_ip: [sa, sb, sc, sd],
+        netmask: [ma, mb, mc, md],
+        mtu: tinyvpn::protocol::DEFAULT_TUN_MTU,
+    };
 
-    let auth_server = server::wait_for_client_and_authenticate(&address, psk)?;
+    let auth_server = server::wait_for_client_and_authenticate(&address, psk, tunnel_config)?;
     
     let tun_device = tun::create_device(
         tun::SERVER_TUN_NAME,
         address_plan.server_address,
         tun::VPN_TUN_NETMASK,
+        tunnel_config.mtu,
     )?;
     let (a, b, c, d) = address_plan.server_address;
-    println!("Server TUN '{}' is up at {a}.{b}.{c}.{d}/24", tun::SERVER_TUN_NAME);
+    println!("Server TUN '{}' is up at {a}.{b}.{c}.{d}/24 with MTU {}", tun::SERVER_TUN_NAME, tunnel_config.mtu);
 
     let mut _routing_guard = None;
     if routing_settings.nat_enabled {
@@ -106,19 +116,36 @@ fn run_udp_client(program: &str, args: &[String], mode: &str) -> std::io::Result
         }
     }
 
-    let tunnel_settings = config::load_tunnel_settings(&config_path)
+    // Keep parsing [tunnel] topology for backwards compatibility with existing config files
+    let _tunnel_settings = config::load_tunnel_settings(&config_path)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e.to_string()))?;
-    let address_plan = tun::TunnelAddressPlan::from_topology(&tunnel_settings.topology);
 
+    // Authenticate FIRST so server can assign tunnel configuration (IPs, netmask, MTU)
     let auth_client = client::authenticate(&address, &psk)?;
-    
+    let server_cfg = *auth_client.tunnel_config();
+    println!(
+        "Client: received server-assigned tunnel config: client IP {}.{}.{}.{}, server IP {}.{}.{}.{}, netmask {}.{}.{}.{}, MTU {}",
+        server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3],
+        server_cfg.server_ip[0], server_cfg.server_ip[1], server_cfg.server_ip[2], server_cfg.server_ip[3],
+        server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3],
+        server_cfg.mtu,
+    );
+
+    let client_ip_tuple = (server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3]);
+    let netmask_tuple = (server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3]);
+
     let tun_device = tun::create_device(
         tun::CLIENT_TUN_NAME,
-        address_plan.client_address,
-        tun::VPN_TUN_NETMASK,
+        client_ip_tuple,
+        netmask_tuple,
+        server_cfg.mtu,
     )?;
-    let (a, b, c, d) = address_plan.client_address;
-    println!("Client TUN '{}' is up at {a}.{b}.{c}.{d}/24", tun::CLIENT_TUN_NAME);
+    println!(
+        "Client TUN '{}' is up at {}.{}.{}.{}/24 with MTU {}",
+        tun::CLIENT_TUN_NAME,
+        client_ip_tuple.0, client_ip_tuple.1, client_ip_tuple.2, client_ip_tuple.3,
+        server_cfg.mtu
+    );
 
     let server_ip = auth_client.server_ip()?;
     let _routing_guard = client::configure_client_routing(&routing_settings, server_ip)?;

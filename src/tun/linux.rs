@@ -60,15 +60,16 @@ const TEST_TUN_ADDRESS: (u8, u8, u8, u8) = (10, 13, 13, 1);
 const TEST_TUN_NETMASK: (u8, u8, u8, u8) = (255, 255, 255, 0);
 
 /// Create and bring up a Linux TUN device with the given
-/// name/address/netmask. Called by `super::create_device`, which wraps
+/// name/address/netmask/mtu. Called by `super::create_device`, which wraps
 /// the result in the platform-independent `PacketDevice`.
 pub fn create_raw_device(
     name: &str,
     address: (u8, u8, u8, u8),
     netmask: (u8, u8, u8, u8),
+    mtu: u16,
 ) -> io::Result<Device> {
     let mut config = tun::Configuration::default();
-    config.tun_name(name).address(address).netmask(netmask).up();
+    config.tun_name(name).address(address).netmask(netmask).mtu(mtu).up();
 
     config.platform_config(|platform_config| {
         // Creating/configuring a TUN device requires root or CAP_NET_ADMIN.
@@ -90,7 +91,7 @@ pub fn create_raw_device(
 pub fn run() -> io::Result<()> {
     let echo_back = std::env::var("TINY_VPN_TUN_ECHO").as_deref() == Ok("1");
 
-    let dev = create_raw_device(TEST_TUN_NAME, TEST_TUN_ADDRESS, TEST_TUN_NETMASK)?;
+    let dev = create_raw_device(TEST_TUN_NAME, TEST_TUN_ADDRESS, TEST_TUN_NETMASK, crate::protocol::DEFAULT_TUN_MTU)?;
     let (mut reader, mut writer) = dev.split();
 
     let (a, b, c, d) = TEST_TUN_ADDRESS;

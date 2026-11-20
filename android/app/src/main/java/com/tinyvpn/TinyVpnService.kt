@@ -57,6 +57,7 @@ class TinyVpnService : VpnService() {
         val builder = Builder()
             .setSession("Tiny VPN")
             .addAddress("10.13.13.1", 24)
+            .setMtu(1380)
             
         // Unconditionally set blocking as minimum API is 29.
         builder.setBlocking(true)

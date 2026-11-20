@@ -335,7 +335,7 @@ pub const RANDOM_SIZE: usize = 32;
 /// Size of a handshake authentication tag (an HKDF-Expand output).
 pub const HANDSHAKE_TAG_SIZE: usize = 32;
 
-const HKDF_CONTEXT_PREFIX: &[u8] = b"tiny-vpn-v0.7";
+const HKDF_CONTEXT_PREFIX: &[u8] = b"tiny-vpn-v2";
 
 /// Generate a fresh, cryptographically secure random value for use as a
 /// handshake's `client_random`/`server_random`. Backed by the OS CSPRNG
@@ -361,25 +361,25 @@ fn hkdf_expand_32(psk: &[u8; KEY_SIZE], info: &[u8]) -> [u8; 32] {
 }
 
 /// Compute the authentication tag for a handshake message, binding
-/// `message_type`, `version`, `client_random`, and `server_random` --
-/// exactly the values the v0.7 spec requires a handshake tag to cover.
-/// Used for both the server's `Response` tag and the client's `Confirm`
-/// tag; `message_type` (the two are different constants -- see
-/// `protocol::MSG_TYPE_HANDSHAKE_RESPONSE`/`MSG_TYPE_HANDSHAKE_CONFIRM`)
-/// keeps the two tags from ever being valid for each other's purpose.
+/// `message_type`, `version`, `client_random`, `server_random`, and
+/// `tunnel_config_bytes`.
 pub fn handshake_tag(
     message_type: u8,
     version: u8,
     psk: &[u8; KEY_SIZE],
     client_random: &[u8; RANDOM_SIZE],
     server_random: &[u8; RANDOM_SIZE],
+    tunnel_config_bytes: &[u8; crate::protocol::TUNNEL_CONFIG_SIZE],
 ) -> [u8; HANDSHAKE_TAG_SIZE] {
-    let mut info = Vec::with_capacity(HKDF_CONTEXT_PREFIX.len() + 2 + RANDOM_SIZE * 2);
+    let mut info = Vec::with_capacity(
+        HKDF_CONTEXT_PREFIX.len() + 2 + RANDOM_SIZE * 2 + crate::protocol::TUNNEL_CONFIG_SIZE,
+    );
     info.extend_from_slice(HKDF_CONTEXT_PREFIX);
     info.push(message_type);
     info.push(version);
     info.extend_from_slice(client_random);
     info.extend_from_slice(server_random);
+    info.extend_from_slice(tunnel_config_bytes);
     hkdf_expand_32(psk, &info)
 }
 
@@ -622,13 +622,18 @@ mod tests {
         assert_ne!(a, b);
     }
 
+    fn test_config_bytes(byte: u8) -> [u8; crate::protocol::TUNNEL_CONFIG_SIZE] {
+        [byte; crate::protocol::TUNNEL_CONFIG_SIZE]
+    }
+
     #[test]
     fn handshake_tag_round_trip_with_matching_psk() {
         let psk = test_psk(0x01);
         let client_random = test_random(0xAA);
         let server_random = test_random(0xBB);
-        let tag = handshake_tag(2, 1, &psk, &client_random, &server_random);
-        let recomputed = handshake_tag(2, 1, &psk, &client_random, &server_random);
+        let config = test_config_bytes(0x10);
+        let tag = handshake_tag(2, 2, &psk, &client_random, &server_random, &config);
+        let recomputed = handshake_tag(2, 2, &psk, &client_random, &server_random, &config);
         assert!(verify_tag(&tag, &recomputed));
     }
 
@@ -636,8 +641,9 @@ mod tests {
     fn handshake_tag_wrong_psk_fails() {
         let client_random = test_random(0xAA);
         let server_random = test_random(0xBB);
-        let tag_a = handshake_tag(2, 1, &test_psk(0x01), &client_random, &server_random);
-        let tag_b = handshake_tag(2, 1, &test_psk(0x02), &client_random, &server_random);
+        let config = test_config_bytes(0x10);
+        let tag_a = handshake_tag(2, 2, &test_psk(0x01), &client_random, &server_random, &config);
+        let tag_b = handshake_tag(2, 2, &test_psk(0x02), &client_random, &server_random, &config);
         assert!(!verify_tag(&tag_a, &tag_b));
     }
 
@@ -645,8 +651,9 @@ mod tests {
     fn handshake_tag_modified_client_random_fails() {
         let psk = test_psk(0x01);
         let server_random = test_random(0xBB);
-        let tag = handshake_tag(2, 1, &psk, &test_random(0xAA), &server_random);
-        let recomputed = handshake_tag(2, 1, &psk, &test_random(0xAC), &server_random);
+        let config = test_config_bytes(0x10);
+        let tag = handshake_tag(2, 2, &psk, &test_random(0xAA), &server_random, &config);
+        let recomputed = handshake_tag(2, 2, &psk, &test_random(0xAC), &server_random, &config);
         assert!(!verify_tag(&tag, &recomputed));
     }
 
@@ -654,8 +661,9 @@ mod tests {
     fn handshake_tag_modified_server_random_fails() {
         let psk = test_psk(0x01);
         let client_random = test_random(0xAA);
-        let tag = handshake_tag(2, 1, &psk, &client_random, &test_random(0xBB));
-        let recomputed = handshake_tag(2, 1, &psk, &client_random, &test_random(0xBC));
+        let config = test_config_bytes(0x10);
+        let tag = handshake_tag(2, 2, &psk, &client_random, &test_random(0xBB), &config);
+        let recomputed = handshake_tag(2, 2, &psk, &client_random, &test_random(0xBC), &config);
         assert!(!verify_tag(&tag, &recomputed));
     }
 
@@ -664,9 +672,10 @@ mod tests {
         let psk = test_psk(0x01);
         let client_random = test_random(0xAA);
         let server_random = test_random(0xBB);
+        let config = test_config_bytes(0x10);
         // Response tag (type 2) must not validate as a Confirm tag (type 3).
-        let response_tag = handshake_tag(2, 1, &psk, &client_random, &server_random);
-        let confirm_tag = handshake_tag(3, 1, &psk, &client_random, &server_random);
+        let response_tag = handshake_tag(2, 2, &psk, &client_random, &server_random, &config);
+        let confirm_tag = handshake_tag(3, 2, &psk, &client_random, &server_random, &config);
         assert!(!verify_tag(&response_tag, &confirm_tag));
     }
 
@@ -675,9 +684,24 @@ mod tests {
         let psk = test_psk(0x01);
         let client_random = test_random(0xAA);
         let server_random = test_random(0xBB);
-        let tag_v1 = handshake_tag(2, 1, &psk, &client_random, &server_random);
-        let tag_v2 = handshake_tag(2, 2, &psk, &client_random, &server_random);
+        let config = test_config_bytes(0x10);
+        let tag_v1 = handshake_tag(2, 1, &psk, &client_random, &server_random, &config);
+        let tag_v2 = handshake_tag(2, 2, &psk, &client_random, &server_random, &config);
         assert!(!verify_tag(&tag_v1, &tag_v2));
+    }
+
+    #[test]
+    fn handshake_tag_modified_tunnel_config_fails() {
+        let psk = test_psk(0x01);
+        let client_random = test_random(0xAA);
+        let server_random = test_random(0xBB);
+        let config_a = test_config_bytes(0x10);
+        let mut config_b = config_a;
+        // Flip one bit in the tunnel configuration bytes
+        config_b[0] ^= 0x01;
+        let tag_a = handshake_tag(2, 2, &psk, &client_random, &server_random, &config_a);
+        let tag_b = handshake_tag(2, 2, &psk, &client_random, &server_random, &config_b);
+        assert!(!verify_tag(&tag_a, &tag_b));
     }
 
     #[test]

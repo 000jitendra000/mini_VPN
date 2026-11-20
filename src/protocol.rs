@@ -270,14 +270,119 @@ pub const HANDSHAKE_RANDOM_SIZE: usize = 32;
 /// computes or verifies one itself.
 pub const HANDSHAKE_TAG_SIZE: usize = 32;
 
-/// The only handshake protocol version that currently exists.
-pub const HANDSHAKE_VERSION: u8 = 1;
+/// Size of the serialized tunnel configuration payload in `HandshakeResponse`.
+pub const TUNNEL_CONFIG_SIZE: usize = 14;
 
-/// Leading message-type byte for each kind of v0.7 UDP datagram.
+/// Default MTU for the TUN interface (1380 bytes, leaving headroom for outer UDP/IP overhead).
+pub const DEFAULT_TUN_MTU: u16 = 1380;
+
+/// Minimum MTU accepted by the tunnel configuration (IPv4 minimum reassembly buffer limit).
+pub const MIN_TUN_MTU: u16 = 576;
+
+/// Maximum MTU accepted by the tunnel configuration (standard Ethernet MTU).
+pub const MAX_TUN_MTU: u16 = 1500;
+
+/// Handshake protocol version (v2: server-assigned tunnel configuration and MTU).
+pub const HANDSHAKE_VERSION: u8 = 2;
+
+/// Leading message-type byte for each kind of v0.7/v2 UDP datagram.
 pub const MSG_TYPE_HANDSHAKE_INIT: u8 = 1;
 pub const MSG_TYPE_HANDSHAKE_RESPONSE: u8 = 2;
 pub const MSG_TYPE_HANDSHAKE_CONFIRM: u8 = 3;
 pub const MSG_TYPE_ENCRYPTED_DATA: u8 = 4;
+
+/// Server-assigned tunnel configuration conveyed in `HandshakeResponse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TunnelConfig {
+    pub client_ip: [u8; 4],
+    pub server_ip: [u8; 4],
+    pub netmask: [u8; 4],
+    pub mtu: u16,
+}
+
+/// Errors from decoding a [`TunnelConfig`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TunnelConfigError {
+    TooShort { have: usize, need: usize },
+    InvalidMtu { mtu: u16, min: u16, max: u16 },
+    IdenticalIps([u8; 4]),
+    ZeroAddress(&'static str),
+}
+
+impl fmt::Display for TunnelConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TunnelConfigError::TooShort { have, need } => {
+                write!(f, "tunnel config too short: have {have} bytes, need {need}")
+            }
+            TunnelConfigError::InvalidMtu { mtu, min, max } => {
+                write!(f, "invalid MTU {mtu}: must be between {min} and {max}")
+            }
+            TunnelConfigError::IdenticalIps(ip) => {
+                write!(f, "client and server IP cannot be identical: {ip:?}")
+            }
+            TunnelConfigError::ZeroAddress(msg) => {
+                write!(f, "invalid tunnel IP address: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TunnelConfigError {}
+
+impl TunnelConfig {
+    /// Serialize tunnel configuration to exactly 14 bytes (big-endian).
+    pub fn encode(&self) -> [u8; TUNNEL_CONFIG_SIZE] {
+        let mut bytes = [0u8; TUNNEL_CONFIG_SIZE];
+        bytes[0..4].copy_from_slice(&self.client_ip);
+        bytes[4..8].copy_from_slice(&self.server_ip);
+        bytes[8..12].copy_from_slice(&self.netmask);
+        bytes[12..14].copy_from_slice(&self.mtu.to_be_bytes());
+        bytes
+    }
+
+    /// Parse and validate tunnel configuration from raw bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, TunnelConfigError> {
+        if bytes.len() < TUNNEL_CONFIG_SIZE {
+            return Err(TunnelConfigError::TooShort {
+                have: bytes.len(),
+                need: TUNNEL_CONFIG_SIZE,
+            });
+        }
+
+        let mut client_ip = [0u8; 4];
+        client_ip.copy_from_slice(&bytes[0..4]);
+        let mut server_ip = [0u8; 4];
+        server_ip.copy_from_slice(&bytes[4..8]);
+        let mut netmask = [0u8; 4];
+        netmask.copy_from_slice(&bytes[8..12]);
+        let mtu = u16::from_be_bytes([bytes[12], bytes[13]]);
+
+        if mtu < MIN_TUN_MTU || mtu > MAX_TUN_MTU {
+            return Err(TunnelConfigError::InvalidMtu {
+                mtu,
+                min: MIN_TUN_MTU,
+                max: MAX_TUN_MTU,
+            });
+        }
+        if client_ip == server_ip {
+            return Err(TunnelConfigError::IdenticalIps(client_ip));
+        }
+        if client_ip == [0; 4] {
+            return Err(TunnelConfigError::ZeroAddress("client IP cannot be 0.0.0.0"));
+        }
+        if server_ip == [0; 4] {
+            return Err(TunnelConfigError::ZeroAddress("server IP cannot be 0.0.0.0"));
+        }
+
+        Ok(TunnelConfig {
+            client_ip,
+            server_ip,
+            netmask,
+            mtu,
+        })
+    }
+}
 
 /// A handshake message. Does not include `EncryptedData` -- see
 /// [`UdpMessage`] for the outer type that also distinguishes encrypted
@@ -289,15 +394,14 @@ pub enum HandshakeMessage {
         version: u8,
         client_random: [u8; HANDSHAKE_RANDOM_SIZE],
     },
-    /// Server -> Client: "here's my randomness, and proof I know the PSK
-    /// (a tag over version + client_random + server_random)."
+    /// Server -> Client: "here's my randomness, assigned tunnel config, and proof I know the PSK."
     Response {
         version: u8,
         server_random: [u8; HANDSHAKE_RANDOM_SIZE],
+        tunnel_config: TunnelConfig,
         tag: [u8; HANDSHAKE_TAG_SIZE],
     },
-    /// Client -> Server: "proof I also know the PSK (a tag over the same
-    /// values, with a different message-type domain separator)."
+    /// Client -> Server: "proof I also know the PSK (a tag over the same values including tunnel config)."
     Confirm { tag: [u8; HANDSHAKE_TAG_SIZE] },
 }
 
@@ -325,10 +429,12 @@ impl HandshakeMessage {
             HandshakeMessage::Response {
                 version,
                 server_random,
+                tunnel_config,
                 tag,
             } => {
                 buf.push(*version);
                 buf.extend_from_slice(server_random);
+                buf.extend_from_slice(&tunnel_config.encode());
                 buf.extend_from_slice(tag);
             }
             HandshakeMessage::Confirm { tag } => {
@@ -366,7 +472,7 @@ impl HandshakeMessage {
                 })
             }
             MSG_TYPE_HANDSHAKE_RESPONSE => {
-                let need = 1 + HANDSHAKE_RANDOM_SIZE + HANDSHAKE_TAG_SIZE;
+                let need = 1 + HANDSHAKE_RANDOM_SIZE + TUNNEL_CONFIG_SIZE + HANDSHAKE_TAG_SIZE;
                 if rest.len() != need {
                     return Err(HandshakeError::WrongLength {
                         message_type,
@@ -377,11 +483,15 @@ impl HandshakeMessage {
                 let version = rest[0];
                 let mut server_random = [0u8; HANDSHAKE_RANDOM_SIZE];
                 server_random.copy_from_slice(&rest[1..1 + HANDSHAKE_RANDOM_SIZE]);
+                let config_start = 1 + HANDSHAKE_RANDOM_SIZE;
+                let config_end = config_start + TUNNEL_CONFIG_SIZE;
+                let tunnel_config = TunnelConfig::decode(&rest[config_start..config_end])?;
                 let mut tag = [0u8; HANDSHAKE_TAG_SIZE];
-                tag.copy_from_slice(&rest[1 + HANDSHAKE_RANDOM_SIZE..]);
+                tag.copy_from_slice(&rest[config_end..]);
                 Ok(HandshakeMessage::Response {
                     version,
                     server_random,
+                    tunnel_config,
                     tag,
                 })
             }
@@ -456,6 +566,14 @@ pub enum HandshakeError {
         have: usize,
         need: usize,
     },
+    /// The embedded tunnel configuration failed to decode or validate.
+    InvalidTunnelConfig(TunnelConfigError),
+}
+
+impl From<TunnelConfigError> for HandshakeError {
+    fn from(err: TunnelConfigError) -> Self {
+        HandshakeError::InvalidTunnelConfig(err)
+    }
 }
 
 impl fmt::Display for HandshakeError {
@@ -476,6 +594,9 @@ impl fmt::Display for HandshakeError {
                     f,
                     "wrong length for message type {message_type}: have {have} bytes, need exactly {need}"
                 )
+            }
+            HandshakeError::InvalidTunnelConfig(err) => {
+                write!(f, "invalid tunnel configuration in handshake: {err}")
             }
         }
     }
@@ -632,6 +753,90 @@ mod tests {
         [byte; HANDSHAKE_TAG_SIZE]
     }
 
+    fn sample_tunnel_config() -> TunnelConfig {
+        TunnelConfig {
+            client_ip: [10, 13, 13, 1],
+            server_ip: [10, 13, 13, 2],
+            netmask: [255, 255, 255, 0],
+            mtu: DEFAULT_TUN_MTU,
+        }
+    }
+
+    #[test]
+    fn tunnel_config_round_trip() {
+        let original = sample_tunnel_config();
+        let encoded = original.encode();
+        assert_eq!(encoded.len(), TUNNEL_CONFIG_SIZE);
+        let decoded = TunnelConfig::decode(&encoded).unwrap();
+        assert_eq!(original, decoded);
+    }
+
+    #[test]
+    fn tunnel_config_rejects_invalid_mtu() {
+        let mut cfg = sample_tunnel_config();
+
+        cfg.mtu = 0;
+        assert!(matches!(
+            TunnelConfig::decode(&cfg.encode()),
+            Err(TunnelConfigError::InvalidMtu { mtu: 0, .. })
+        ));
+
+        cfg.mtu = 575;
+        assert!(matches!(
+            TunnelConfig::decode(&cfg.encode()),
+            Err(TunnelConfigError::InvalidMtu { mtu: 575, .. })
+        ));
+
+        cfg.mtu = 1501;
+        assert!(matches!(
+            TunnelConfig::decode(&cfg.encode()),
+            Err(TunnelConfigError::InvalidMtu { mtu: 1501, .. })
+        ));
+
+        // Exact boundary limits must be accepted
+        cfg.mtu = MIN_TUN_MTU;
+        assert!(TunnelConfig::decode(&cfg.encode()).is_ok());
+
+        cfg.mtu = MAX_TUN_MTU;
+        assert!(TunnelConfig::decode(&cfg.encode()).is_ok());
+    }
+
+    #[test]
+    fn tunnel_config_rejects_identical_ips() {
+        let mut cfg = sample_tunnel_config();
+        cfg.server_ip = cfg.client_ip;
+        assert!(matches!(
+            TunnelConfig::decode(&cfg.encode()),
+            Err(TunnelConfigError::IdenticalIps(_))
+        ));
+    }
+
+    #[test]
+    fn tunnel_config_rejects_zero_ips() {
+        let mut cfg = sample_tunnel_config();
+        cfg.client_ip = [0, 0, 0, 0];
+        assert!(matches!(
+            TunnelConfig::decode(&cfg.encode()),
+            Err(TunnelConfigError::ZeroAddress(_))
+        ));
+
+        let mut cfg2 = sample_tunnel_config();
+        cfg2.server_ip = [0, 0, 0, 0];
+        assert!(matches!(
+            TunnelConfig::decode(&cfg2.encode()),
+            Err(TunnelConfigError::ZeroAddress(_))
+        ));
+    }
+
+    #[test]
+    fn tunnel_config_rejects_truncated_bytes() {
+        let bytes = [0u8; TUNNEL_CONFIG_SIZE - 1];
+        assert!(matches!(
+            TunnelConfig::decode(&bytes),
+            Err(TunnelConfigError::TooShort { .. })
+        ));
+    }
+
     #[test]
     fn handshake_init_round_trips() {
         let message = HandshakeMessage::Init {
@@ -649,13 +854,14 @@ mod tests {
         let message = HandshakeMessage::Response {
             version: HANDSHAKE_VERSION,
             server_random: sample_random(0xBB),
+            tunnel_config: sample_tunnel_config(),
             tag: sample_tag(0xCC),
         };
         let encoded = message.encode();
         assert_eq!(encoded[0], MSG_TYPE_HANDSHAKE_RESPONSE);
         assert_eq!(
             encoded.len(),
-            1 + 1 + HANDSHAKE_RANDOM_SIZE + HANDSHAKE_TAG_SIZE
+            1 + 1 + HANDSHAKE_RANDOM_SIZE + TUNNEL_CONFIG_SIZE + HANDSHAKE_TAG_SIZE
         );
         assert_eq!(HandshakeMessage::decode(&encoded).unwrap(), message);
     }

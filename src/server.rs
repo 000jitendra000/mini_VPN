@@ -112,6 +112,7 @@ pub fn run_vpn(address: &str) -> io::Result<()> {
         tun::SERVER_TUN_NAME,
         address_plan.server_address,
         tun::VPN_TUN_NETMASK,
+        protocol::DEFAULT_TUN_MTU,
     )?;
     let (a, b, c, d) = address_plan.server_address;
     println!(
@@ -160,11 +161,13 @@ pub struct AuthenticatedServer {
     peer: SocketAddr,
     established_peer_and_rx_cipher: Option<(SocketAddr, Arc<Cipher>)>,
     psk: [u8; crypto::KEY_SIZE],
+    pub tunnel_config: protocol::TunnelConfig,
 }
 
 pub fn wait_for_client_and_authenticate(
     bind_address: &str,
     psk: [u8; crypto::KEY_SIZE],
+    tunnel_config: protocol::TunnelConfig,
 ) -> io::Result<AuthenticatedServer> {
     // Safe to install unconditionally: this only affects process signal
     // handling (letting a blocking recv return with Interrupted on
@@ -191,7 +194,7 @@ pub fn wait_for_client_and_authenticate(
             Err(e) => return Err(e),
         };
 
-        let action = handle_incoming_datagram(&mut session, sender, &buf[..n], &psk);
+        let action = handle_incoming_datagram(&mut session, sender, &buf[..n], &psk, &tunnel_config);
 
         match action {
             ServerAction::Reply(addr, bytes) => {
@@ -204,6 +207,7 @@ pub fn wait_for_client_and_authenticate(
                     peer,
                     established_peer_and_rx_cipher: Some((peer, server_to_client)),
                     psk,
+                    tunnel_config,
                 });
             }
             ServerAction::WriteToTun(_) => unreachable!(),
@@ -245,7 +249,7 @@ impl AuthenticatedServer {
                 Err(e) => return Err(e),
             };
 
-            let action = handle_incoming_datagram(&mut self.session, sender, &buf[..n], &self.psk);
+            let action = handle_incoming_datagram(&mut self.session, sender, &buf[..n], &self.psk, &self.tunnel_config);
 
             match action {
                 ServerAction::Reply(addr, bytes) => {
@@ -287,6 +291,7 @@ enum ServerSession {
         peer: SocketAddr,
         client_random: [u8; crypto::RANDOM_SIZE],
         server_random: [u8; crypto::RANDOM_SIZE],
+        tunnel_config: protocol::TunnelConfig,
     },
     /// Handshake completed and authenticated. Only `peer` may send
     /// `EncryptedData`, decrypted with `client_to_server`.
@@ -316,7 +321,7 @@ enum ServerAction {
 
 /// Decide what to do with one datagram (`bytes`, from `sender`) given the
 /// server's current session state, mutating `session` as needed. This is
-/// the entire v0.7 server-side protocol: handshake responder, handshake
+/// the entire v0.7/v2 server-side protocol: handshake responder, handshake
 /// authentication, and the gate that decides whether `EncryptedData` is
 /// accepted at all.
 ///
@@ -328,6 +333,7 @@ fn handle_incoming_datagram(
     sender: SocketAddr,
     bytes: &[u8],
     psk: &[u8; crypto::KEY_SIZE],
+    tunnel_config: &protocol::TunnelConfig,
 ) -> ServerAction {
     let message = match protocol::UdpMessage::decode(bytes) {
         Ok(message) => message,
@@ -358,16 +364,19 @@ fn handle_incoming_datagram(
 
             println!("Server: handshake received from {sender}");
             let server_random = crypto::generate_random();
+            let config_bytes = tunnel_config.encode();
             let tag = crypto::handshake_tag(
                 protocol::MSG_TYPE_HANDSHAKE_RESPONSE,
                 protocol::HANDSHAKE_VERSION,
                 psk,
                 &client_random,
                 &server_random,
+                &config_bytes,
             );
             let response = protocol::HandshakeMessage::Response {
                 version: protocol::HANDSHAKE_VERSION,
                 server_random,
+                tunnel_config: *tunnel_config,
                 tag,
             };
 
@@ -375,17 +384,19 @@ fn handle_incoming_datagram(
                 peer: sender,
                 client_random,
                 server_random,
+                tunnel_config: *tunnel_config,
             };
             ServerAction::Reply(sender, response.encode())
         }
 
         protocol::UdpMessage::Handshake(protocol::HandshakeMessage::Confirm { tag }) => {
-            let (peer, client_random, server_random) = match session {
+            let (peer, client_random, server_random, tunnel_config) = match session {
                 ServerSession::HandshakeInProgress {
                     peer,
                     client_random,
                     server_random,
-                } if *peer == sender => (*peer, *client_random, *server_random),
+                    tunnel_config,
+                } if *peer == sender => (*peer, *client_random, *server_random, *tunnel_config),
                 _ => {
                     println!("Server: dropping HandshakeConfirm from {sender}: no matching in-progress handshake");
                     return ServerAction::Drop;
@@ -398,6 +409,7 @@ fn handle_incoming_datagram(
                 psk,
                 &client_random,
                 &server_random,
+                &tunnel_config.encode(),
             );
             if !crypto::verify_tag(&expected, &tag) {
                 println!("Server: handshake authentication failed for {sender}");
@@ -487,6 +499,15 @@ mod tests {
         SocketAddr::from(([127, 0, 0, 1], port))
     }
 
+    fn test_tunnel_config() -> protocol::TunnelConfig {
+        protocol::TunnelConfig {
+            client_ip: [10, 13, 13, 1],
+            server_ip: [10, 13, 13, 2],
+            netmask: [255, 255, 255, 0],
+            mtu: protocol::DEFAULT_TUN_MTU,
+        }
+    }
+
     /// Drive a full, valid handshake against a fresh `ServerSession`,
     /// returning the session (now `Established`) and the derived
     /// `client_to_server`/`server_to_client` ciphers the "client side"
@@ -496,13 +517,14 @@ mod tests {
     fn run_valid_handshake(psk: &[u8; crypto::KEY_SIZE], peer: SocketAddr) -> (ServerSession, crypto::SessionCiphers) {
         let mut session = ServerSession::NoSession;
         let client_random = crypto::generate_random();
+        let tunnel_config = test_tunnel_config();
 
         let init = protocol::HandshakeMessage::Init {
             version: protocol::HANDSHAKE_VERSION,
             client_random,
         }
         .encode();
-        let action = handle_incoming_datagram(&mut session, peer, &init, psk);
+        let action = handle_incoming_datagram(&mut session, peer, &init, psk, &tunnel_config);
         let server_random = match action {
             ServerAction::Reply(addr, bytes) => {
                 assert_eq!(addr, peer);
@@ -520,9 +542,10 @@ mod tests {
             psk,
             &client_random,
             &server_random,
+            &tunnel_config.encode(),
         );
         let confirm = protocol::HandshakeMessage::Confirm { tag: client_tag }.encode();
-        let action = handle_incoming_datagram(&mut session, peer, &confirm, psk);
+        let action = handle_incoming_datagram(&mut session, peer, &confirm, psk, &tunnel_config);
         assert!(matches!(action, ServerAction::EstablishSession(p, _) if p == peer));
         assert!(matches!(session, ServerSession::Established { .. }));
 
@@ -543,6 +566,7 @@ mod tests {
         let client_psk = test_psk(0x02);
         let peer = addr(2);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         let client_random = crypto::generate_random();
         let init = protocol::HandshakeMessage::Init {
@@ -550,7 +574,7 @@ mod tests {
             client_random,
         }
         .encode();
-        let action = handle_incoming_datagram(&mut session, peer, &init, &server_psk);
+        let action = handle_incoming_datagram(&mut session, peer, &init, &server_psk, &tunnel_config);
         let server_random = match action {
             ServerAction::Reply(_, bytes) => match protocol::HandshakeMessage::decode(&bytes).unwrap() {
                 protocol::HandshakeMessage::Response { server_random, .. } => server_random,
@@ -566,9 +590,10 @@ mod tests {
             &client_psk,
             &client_random,
             &server_random,
+            &tunnel_config.encode(),
         );
         let confirm = protocol::HandshakeMessage::Confirm { tag: bad_tag }.encode();
-        let action = handle_incoming_datagram(&mut session, peer, &confirm, &server_psk);
+        let action = handle_incoming_datagram(&mut session, peer, &confirm, &server_psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
         assert!(matches!(session, ServerSession::NoSession));
     }
@@ -581,6 +606,7 @@ mod tests {
         let psk = test_psk(0x03);
         let peer = addr(3);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         let real_client_random = crypto::generate_random();
         let init = protocol::HandshakeMessage::Init {
@@ -588,7 +614,7 @@ mod tests {
             client_random: real_client_random,
         }
         .encode();
-        let server_random = match handle_incoming_datagram(&mut session, peer, &init, &psk) {
+        let server_random = match handle_incoming_datagram(&mut session, peer, &init, &psk, &tunnel_config) {
             ServerAction::Reply(_, bytes) => match protocol::HandshakeMessage::decode(&bytes).unwrap() {
                 protocol::HandshakeMessage::Response { server_random, .. } => server_random,
                 other => panic!("expected Response, got {other:?}"),
@@ -603,9 +629,10 @@ mod tests {
             &psk,
             &wrong_client_random, // does not match what the server stored
             &server_random,
+            &tunnel_config.encode(),
         );
         let confirm = protocol::HandshakeMessage::Confirm { tag: forged_tag }.encode();
-        let action = handle_incoming_datagram(&mut session, peer, &confirm, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, &confirm, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
     }
 
@@ -614,6 +641,7 @@ mod tests {
         let psk = test_psk(0x04);
         let peer = addr(4);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         let client_random = crypto::generate_random();
         let init = protocol::HandshakeMessage::Init {
@@ -621,7 +649,7 @@ mod tests {
             client_random,
         }
         .encode();
-        let _ = handle_incoming_datagram(&mut session, peer, &init, &psk);
+        let _ = handle_incoming_datagram(&mut session, peer, &init, &psk, &tunnel_config);
 
         // Attacker guesses/uses a different server_random than the one
         // actually sent.
@@ -632,9 +660,10 @@ mod tests {
             &psk,
             &client_random,
             &wrong_server_random,
+            &tunnel_config.encode(),
         );
         let confirm = protocol::HandshakeMessage::Confirm { tag: forged_tag }.encode();
-        let action = handle_incoming_datagram(&mut session, peer, &confirm, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, &confirm, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
     }
 
@@ -643,6 +672,7 @@ mod tests {
         let psk = test_psk(0x05);
         let peer = addr(5);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         let client_random = crypto::generate_random();
         let init = protocol::HandshakeMessage::Init {
@@ -650,12 +680,12 @@ mod tests {
             client_random,
         }
         .encode();
-        let _ = handle_incoming_datagram(&mut session, peer, &init, &psk);
+        let _ = handle_incoming_datagram(&mut session, peer, &init, &psk, &tunnel_config);
 
         let mut tag = [0u8; crypto::HANDSHAKE_TAG_SIZE];
         tag[0] ^= 0xFF; // garbage tag, definitely wrong
         let confirm = protocol::HandshakeMessage::Confirm { tag }.encode();
-        let action = handle_incoming_datagram(&mut session, peer, &confirm, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, &confirm, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
     }
 
@@ -664,13 +694,14 @@ mod tests {
         let psk = test_psk(0x06);
         let peer = addr(6);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         let init = protocol::HandshakeMessage::Init {
             version: protocol::HANDSHAKE_VERSION + 1, // unsupported
             client_random: crypto::generate_random(),
         }
         .encode();
-        let action = handle_incoming_datagram(&mut session, peer, &init, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, &init, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
         assert!(matches!(session, ServerSession::NoSession));
     }
@@ -680,6 +711,7 @@ mod tests {
         let psk = test_psk(0x07);
         let peer = addr(7);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         let full = protocol::HandshakeMessage::Init {
             version: protocol::HANDSHAKE_VERSION,
@@ -687,7 +719,7 @@ mod tests {
         }
         .encode();
         let truncated = &full[..full.len() - 5];
-        let action = handle_incoming_datagram(&mut session, peer, truncated, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, truncated, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
     }
 
@@ -696,14 +728,15 @@ mod tests {
         let psk = test_psk(0x08);
         let peer = addr(8);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         // Random garbage, including an empty message and an unknown type.
         assert!(matches!(
-            handle_incoming_datagram(&mut session, peer, &[], &psk),
+            handle_incoming_datagram(&mut session, peer, &[], &psk, &tunnel_config),
             ServerAction::Drop
         ));
         assert!(matches!(
-            handle_incoming_datagram(&mut session, peer, &[0xFF, 0x01, 0x02], &psk),
+            handle_incoming_datagram(&mut session, peer, &[0xFF, 0x01, 0x02], &psk, &tunnel_config),
             ServerAction::Drop
         ));
     }
@@ -713,13 +746,14 @@ mod tests {
         let psk = test_psk(0x09);
         let peer = addr(9);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         // Fabricate a plausible-looking EncryptedData datagram; its
         // contents don't matter because there's no session to decrypt it
         // under yet.
         let fake_envelope = vec![0u8; crypto::COUNTER_SIZE + 32];
         let datagram = protocol::encode_encrypted_data(&fake_envelope);
-        let action = handle_incoming_datagram(&mut session, peer, &datagram, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, &datagram, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
 
         // Also rejected while a handshake is merely in progress (not yet
@@ -729,22 +763,18 @@ mod tests {
             client_random: crypto::generate_random(),
         }
         .encode();
-        let _ = handle_incoming_datagram(&mut session, peer, &init, &psk);
+        let _ = handle_incoming_datagram(&mut session, peer, &init, &psk, &tunnel_config);
         assert!(matches!(session, ServerSession::HandshakeInProgress { .. }));
-        let action = handle_incoming_datagram(&mut session, peer, &datagram, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, &datagram, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
     }
 
     #[test]
     fn old_session_data_is_rejected_after_a_new_session_starts() {
-        // Establish session A, then start (but don't finish) a brand new
-        // handshake attempt from a NEW peer while restarting the whole
-        // state (simulating a server restart between sessions, which is
-        // really just a fresh `ServerSession::NoSession`). Data encrypted
-        // under session A's key must not be accepted by session B.
         let psk = test_psk(0x0A);
         let peer_a = addr(10);
         let (_, session_a_ciphers) = run_valid_handshake(&psk, peer_a);
+        let tunnel_config = test_tunnel_config();
 
         let old_envelope = session_a_ciphers
             .client_to_server
@@ -755,13 +785,7 @@ mod tests {
         let peer_b = addr(11);
         let (mut session_b, _) = run_valid_handshake(&psk, peer_b);
 
-        // Session A's peer address is different from session B's, so
-        // this is already rejected on the peer check -- but even if it
-        // somehow arrived from the *same* address, the key would differ
-        // (see crypto::tests::session_from_old_handshake_cannot_be_decrypted_by_new_session
-        // for that half of the guarantee). Here we confirm the
-        // server-level behavior end-to-end.
-        let action = handle_incoming_datagram(&mut session_b, peer_a, &old_datagram, &psk);
+        let action = handle_incoming_datagram(&mut session_b, peer_a, &old_datagram, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
     }
 
@@ -770,17 +794,16 @@ mod tests {
         let psk = test_psk(0x0B);
         let attacker = addr(12);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
-        // A bare EncryptedData datagram, or a Confirm with no preceding
-        // Init, must never move the session into Established.
         let fake_envelope = vec![0u8; crypto::COUNTER_SIZE + 32];
         let datagram = protocol::encode_encrypted_data(&fake_envelope);
-        let _ = handle_incoming_datagram(&mut session, attacker, &datagram, &psk);
+        let _ = handle_incoming_datagram(&mut session, attacker, &datagram, &psk, &tunnel_config);
         assert!(matches!(session, ServerSession::NoSession));
 
         let random_tag = [0u8; crypto::HANDSHAKE_TAG_SIZE];
         let confirm = protocol::HandshakeMessage::Confirm { tag: random_tag }.encode();
-        let _ = handle_incoming_datagram(&mut session, attacker, &confirm, &psk);
+        let _ = handle_incoming_datagram(&mut session, attacker, &confirm, &psk, &tunnel_config);
         assert!(matches!(session, ServerSession::NoSession));
     }
 
@@ -790,6 +813,7 @@ mod tests {
         let real_peer = addr(13);
         let attacker = addr(14);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
         let client_random = crypto::generate_random();
         let init = protocol::HandshakeMessage::Init {
@@ -797,7 +821,7 @@ mod tests {
             client_random,
         }
         .encode();
-        let server_random = match handle_incoming_datagram(&mut session, real_peer, &init, &psk) {
+        let server_random = match handle_incoming_datagram(&mut session, real_peer, &init, &psk, &tunnel_config) {
             ServerAction::Reply(_, bytes) => match protocol::HandshakeMessage::decode(&bytes).unwrap() {
                 protocol::HandshakeMessage::Response { server_random, .. } => server_random,
                 other => panic!("expected Response, got {other:?}"),
@@ -811,11 +835,10 @@ mod tests {
             &psk,
             &client_random,
             &server_random,
+            &tunnel_config.encode(),
         );
         let confirm = protocol::HandshakeMessage::Confirm { tag }.encode();
-        // The (valid!) confirm arrives from a different address than the
-        // one that sent Init -- must be rejected.
-        let action = handle_incoming_datagram(&mut session, attacker, &confirm, &psk);
+        let action = handle_incoming_datagram(&mut session, attacker, &confirm, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
         assert!(matches!(session, ServerSession::HandshakeInProgress { .. }));
     }
@@ -825,6 +848,7 @@ mod tests {
         let psk = test_psk(0x0D);
         let peer = addr(15);
         let (mut session, _) = run_valid_handshake(&psk, peer);
+        let tunnel_config = test_tunnel_config();
 
         let new_peer = addr(16);
         let init = protocol::HandshakeMessage::Init {
@@ -832,33 +856,22 @@ mod tests {
             client_random: crypto::generate_random(),
         }
         .encode();
-        let action = handle_incoming_datagram(&mut session, new_peer, &init, &psk);
+        let action = handle_incoming_datagram(&mut session, new_peer, &init, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::Drop));
-        // The existing session must remain untouched.
         assert!(matches!(session, ServerSession::Established { peer: p, .. } if p == peer));
     }
 
-    /// v0.7 correction: the server must not create the TUN interface (or
-    /// its upload thread) until the handshake has actually established a
-    /// session. `handle_incoming_datagram` itself has no TUN dependency,
-    /// so we can verify the *ordering guarantee* purely at the action
-    /// level, with no real TUN device: `EstablishSession` must always be
-    /// the action that authorizes TUN creation in the caller
-    /// (`run_server_receive_loop`), and no `WriteToTun` action can ever
-    /// be produced before that has happened for the current session.
     #[test]
     fn establish_session_action_precedes_any_write_to_tun_action() {
         let psk = test_psk(0x0E);
         let peer = addr(17);
         let mut session = ServerSession::NoSession;
+        let tunnel_config = test_tunnel_config();
 
-        // Before any handshake at all: a plausible EncryptedData datagram
-        // must never produce WriteToTun (there is no session, so no TUN
-        // should exist yet in the real caller either).
         let fake_envelope = vec![0u8; crypto::COUNTER_SIZE + 32];
         let datagram = protocol::encode_encrypted_data(&fake_envelope);
         assert!(!matches!(
-            handle_incoming_datagram(&mut session, peer, &datagram, &psk),
+            handle_incoming_datagram(&mut session, peer, &datagram, &psk, &tunnel_config),
             ServerAction::WriteToTun(_) | ServerAction::EstablishSession(..)
         ));
 
@@ -869,7 +882,7 @@ mod tests {
             client_random,
         }
         .encode();
-        let server_random = match handle_incoming_datagram(&mut session, peer, &init, &psk) {
+        let server_random = match handle_incoming_datagram(&mut session, peer, &init, &psk, &tunnel_config) {
             ServerAction::Reply(_, bytes) => match protocol::HandshakeMessage::decode(&bytes).unwrap() {
                 protocol::HandshakeMessage::Response { server_random, .. } => server_random,
                 other => panic!("expected Response, got {other:?}"),
@@ -879,33 +892,105 @@ mod tests {
 
         // Still mid-handshake: still no WriteToTun/EstablishSession yet.
         assert!(!matches!(
-            handle_incoming_datagram(&mut session, peer, &datagram, &psk),
+            handle_incoming_datagram(&mut session, peer, &datagram, &psk, &tunnel_config),
             ServerAction::WriteToTun(_) | ServerAction::EstablishSession(..)
         ));
 
-        // Complete the handshake: THIS is the one and only point where
-        // EstablishSession is produced -- the real server creates the
-        // TUN device and spawns the upload thread exactly here.
         let client_tag = crypto::handshake_tag(
             protocol::MSG_TYPE_HANDSHAKE_CONFIRM,
             protocol::HANDSHAKE_VERSION,
             &psk,
             &client_random,
             &server_random,
+            &tunnel_config.encode(),
         );
         let confirm = protocol::HandshakeMessage::Confirm { tag: client_tag }.encode();
-        let action = handle_incoming_datagram(&mut session, peer, &confirm, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, &confirm, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::EstablishSession(p, _) if p == peer));
 
-        // Only now, after EstablishSession, can a real EncryptedData
-        // packet from the established peer produce WriteToTun.
         let session_ciphers = crypto::derive_session_ciphers(&psk, &client_random, &server_random);
         let frame = protocol::Frame::data(vec![0xAB; 10]).unwrap();
         let envelope = session_ciphers
             .client_to_server
             .encrypt(crypto::Direction::ClientToServer, &frame.encode());
         let data_datagram = protocol::encode_encrypted_data(&envelope);
-        let action = handle_incoming_datagram(&mut session, peer, &data_datagram, &psk);
+        let action = handle_incoming_datagram(&mut session, peer, &data_datagram, &psk, &tunnel_config);
         assert!(matches!(action, ServerAction::WriteToTun(ref payload) if *payload == vec![0xAB; 10]));
+    }
+
+    #[test]
+    fn server_sends_exact_configured_topology_to_client() {
+        let psk = test_psk(0x0F);
+        let peer = addr(18);
+        let mut session = ServerSession::NoSession;
+
+        let ics_config = protocol::TunnelConfig {
+            client_ip: [10, 13, 13, 2],
+            server_ip: [10, 13, 13, 1],
+            netmask: [255, 255, 255, 0],
+            mtu: protocol::DEFAULT_TUN_MTU,
+        };
+
+        let init = protocol::HandshakeMessage::Init {
+            version: protocol::HANDSHAKE_VERSION,
+            client_random: crypto::generate_random(),
+        }
+        .encode();
+
+        let action = handle_incoming_datagram(&mut session, peer, &init, &psk, &ics_config);
+        match action {
+            ServerAction::Reply(_, bytes) => {
+                match protocol::HandshakeMessage::decode(&bytes).unwrap() {
+                    protocol::HandshakeMessage::Response { tunnel_config, .. } => {
+                        assert_eq!(tunnel_config, ics_config);
+                        assert_eq!(tunnel_config.server_ip, [10, 13, 13, 1]);
+                        assert_eq!(tunnel_config.client_ip, [10, 13, 13, 2]);
+                        assert_eq!(tunnel_config.mtu, 1380);
+                    }
+                    other => panic!("expected Response, got {other:?}"),
+                }
+            }
+            other => panic!("expected Reply, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn modified_tunnel_config_in_response_fails_client_verification() {
+        let psk = test_psk(0x1F);
+        let peer = addr(19);
+        let mut session = ServerSession::NoSession;
+        let server_cfg = test_tunnel_config();
+        let client_random = crypto::generate_random();
+
+        let init = protocol::HandshakeMessage::Init {
+            version: protocol::HANDSHAKE_VERSION,
+            client_random,
+        }
+        .encode();
+
+        let resp_bytes = match handle_incoming_datagram(&mut session, peer, &init, &psk, &server_cfg) {
+            ServerAction::Reply(_, bytes) => bytes,
+            other => panic!("expected Reply, got {other:?}"),
+        };
+
+        let (version, server_random, mut tunnel_config, tag) = match protocol::HandshakeMessage::decode(&resp_bytes).unwrap() {
+            protocol::HandshakeMessage::Response { version, server_random, tunnel_config, tag } => (version, server_random, tunnel_config, tag),
+            other => panic!("expected Response, got {other:?}"),
+        };
+
+        // Tamper with tunnel_config: change client IP
+        tunnel_config.client_ip[3] ^= 0x01;
+
+        // Client verification with tampered tunnel_config
+        let expected_tag = crypto::handshake_tag(
+            protocol::MSG_TYPE_HANDSHAKE_RESPONSE,
+            version,
+            &psk,
+            &client_random,
+            &server_random,
+            &tunnel_config.encode(),
+        );
+
+        assert!(!crypto::verify_tag(&expected_tag, &tag));
     }
 }

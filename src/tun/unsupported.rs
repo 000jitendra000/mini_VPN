@@ -33,6 +33,7 @@ pub fn create_raw_device(
     _name: &str,
     _address: (u8, u8, u8, u8),
     _netmask: (u8, u8, u8, u8),
+    _mtu: u16,
 ) -> io::Result<Device> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "virtual network interface backend not implemented for this platform"))
 }

@@ -9,13 +9,19 @@ use std::net::IpAddr;
 #[cfg(target_os = "linux")]
 mod linux;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(any(target_os = "windows", test))]
+pub mod windows;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 mod unsupported;
 
 #[cfg(target_os = "linux")]
 use linux::Guard as PlatformDnsGuard;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+use windows::Guard as PlatformDnsGuard;
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 use unsupported::Guard as PlatformDnsGuard;
 
 /// The portable intent for OS-level DNS configuration.
@@ -39,7 +45,16 @@ pub fn apply(config: &DnsConfig, tun_interface: &str) -> io::Result<Option<DnsGu
     Ok(Some(DnsGuard { _inner }))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+pub fn apply(config: &DnsConfig, tun_interface: &str) -> io::Result<Option<DnsGuard>> {
+    if !config.enabled {
+        return Ok(None);
+    }
+    let _inner = windows::apply(config, tun_interface)?;
+    Ok(Some(DnsGuard { _inner }))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 pub fn apply(config: &DnsConfig, tun_interface: &str) -> io::Result<Option<DnsGuard>> {
     if !config.enabled {
         return Ok(None);

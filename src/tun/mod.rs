@@ -171,15 +171,16 @@ impl PacketWriter {
 }
 
 /// Create and bring up a virtual network interface with the given
-/// name/address/netmask, using whichever backend is compiled in for the
+/// name/address/netmask/mtu, using whichever backend is compiled in for the
 /// current target.
 #[cfg(target_os = "linux")]
 pub fn create_device(
     name: &str,
     address: (u8, u8, u8, u8),
     netmask: (u8, u8, u8, u8),
+    mtu: u16,
 ) -> io::Result<PacketDevice> {
-    let inner = linux::create_raw_device(name, address, netmask)?;
+    let inner = linux::create_raw_device(name, address, netmask, mtu)?;
     Ok(PacketDevice { inner })
 }
 
@@ -188,8 +189,9 @@ pub fn create_device(
     name: &str,
     address: (u8, u8, u8, u8),
     netmask: (u8, u8, u8, u8),
+    mtu: u16,
 ) -> io::Result<PacketDevice> {
-    let inner = windows::create_raw_device(name, address, netmask)?;
+    let inner = windows::create_raw_device(name, address, netmask, mtu)?;
     Ok(PacketDevice { inner })
 }
 
@@ -198,8 +200,9 @@ pub fn create_device(
     name: &str,
     address: (u8, u8, u8, u8),
     netmask: (u8, u8, u8, u8),
+    mtu: u16,
 ) -> io::Result<PacketDevice> {
-    let inner = unsupported::create_raw_device(name, address, netmask)?;
+    let inner = unsupported::create_raw_device(name, address, netmask, mtu)?;
     Ok(PacketDevice { inner })
 }
 
@@ -208,6 +211,7 @@ pub fn create_device(
     _name: &str,
     _address: (u8, u8, u8, u8),
     _netmask: (u8, u8, u8, u8),
+    _mtu: u16,
 ) -> io::Result<PacketDevice> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,

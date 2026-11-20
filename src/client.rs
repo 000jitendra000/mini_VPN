@@ -112,6 +112,7 @@ pub fn run_vpn(address: &str) -> io::Result<()> {
         tun::CLIENT_TUN_NAME,
         address_plan.client_address,
         tun::VPN_TUN_NETMASK,
+        protocol::DEFAULT_TUN_MTU,
     )?;
     let (a, b, c, d) = address_plan.client_address;
     println!(
@@ -161,7 +162,7 @@ pub fn run_vpn(address: &str) -> io::Result<()> {
 /// value, or any derived key -- only high-level progress and (via
 /// `SessionCiphers`'s fingerprints) a safe, non-secret confirmation that
 /// keys were derived.
-fn perform_handshake(socket: &UdpSocket, psk: &[u8; crypto::KEY_SIZE]) -> io::Result<SessionCiphers> {
+fn perform_handshake(socket: &UdpSocket, psk: &[u8; crypto::KEY_SIZE]) -> io::Result<(SessionCiphers, protocol::TunnelConfig)> {
     let client_random = crypto::generate_random();
 
     let init = protocol::HandshakeMessage::Init {
@@ -184,12 +185,13 @@ fn perform_handshake(socket: &UdpSocket, psk: &[u8; crypto::KEY_SIZE]) -> io::Re
         io::Error::new(io::ErrorKind::InvalidData, format!("malformed handshake response: {e}"))
     })?;
 
-    let (version, server_random, tag) = match message {
+    let (version, server_random, tunnel_config, tag) = match message {
         protocol::UdpMessage::Handshake(protocol::HandshakeMessage::Response {
             version,
             server_random,
+            tunnel_config,
             tag,
-        }) => (version, server_random, tag),
+        }) => (version, server_random, tunnel_config, tag),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -205,12 +207,14 @@ fn perform_handshake(socket: &UdpSocket, psk: &[u8; crypto::KEY_SIZE]) -> io::Re
         ));
     }
 
+    let config_bytes = tunnel_config.encode();
     let expected_tag = crypto::handshake_tag(
         protocol::MSG_TYPE_HANDSHAKE_RESPONSE,
         protocol::HANDSHAKE_VERSION,
         psk,
         &client_random,
         &server_random,
+        &config_bytes,
     );
     if !crypto::verify_tag(&expected_tag, &tag) {
         return Err(io::Error::new(
@@ -228,6 +232,7 @@ fn perform_handshake(socket: &UdpSocket, psk: &[u8; crypto::KEY_SIZE]) -> io::Re
         psk,
         &client_random,
         &server_random,
+        &config_bytes,
     );
     socket.send(&protocol::HandshakeMessage::Confirm { tag: client_tag }.encode())?;
 
@@ -240,7 +245,7 @@ fn perform_handshake(socket: &UdpSocket, psk: &[u8; crypto::KEY_SIZE]) -> io::Re
         session_ciphers.client_to_server_fingerprint, session_ciphers.server_to_client_fingerprint
     );
 
-    Ok(session_ciphers)
+    Ok((session_ciphers, tunnel_config))
 }
 
 /// Create the client TUN interface, load the pre-shared key from
@@ -263,6 +268,7 @@ fn perform_handshake(socket: &UdpSocket, psk: &[u8; crypto::KEY_SIZE]) -> io::Re
 pub struct AuthenticatedClient {
     socket: UdpSocket,
     session_ciphers: SessionCiphers,
+    pub tunnel_config: protocol::TunnelConfig,
 }
 
 pub fn authenticate(server_address: &str, psk: &[u8; crypto::KEY_SIZE]) -> io::Result<AuthenticatedClient> {
@@ -284,11 +290,15 @@ pub fn authenticate_with_socket(socket: UdpSocket, server_address: &str, psk: &[
         socket.local_addr()?
     );
 
-    let session_ciphers = perform_handshake(&socket, psk)?;
-    Ok(AuthenticatedClient { socket, session_ciphers })
+    let (session_ciphers, tunnel_config) = perform_handshake(&socket, psk)?;
+    Ok(AuthenticatedClient { socket, session_ciphers, tunnel_config })
 }
 
 impl AuthenticatedClient {
+    pub fn tunnel_config(&self) -> &protocol::TunnelConfig {
+        &self.tunnel_config
+    }
+
     pub fn server_ip(&self) -> io::Result<IpAddr> {
         Ok(self.socket.peer_addr()?.ip())
     }

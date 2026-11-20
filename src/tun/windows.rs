@@ -17,7 +17,48 @@ pub struct Writer {
     session: Arc<Session>,
 }
 
-pub fn create_raw_device(name: &str, address: (u8, u8, u8, u8), netmask: (u8, u8, u8, u8)) -> io::Result<Device> {
+fn validate_interface_name(name: &str) -> io::Result<()> {
+    if name.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "interface name cannot be empty"));
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ' ') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("interface name '{name}' contains invalid characters"),
+        ));
+    }
+    Ok(())
+}
+
+fn run_powershell(command: &str) -> io::Result<String> {
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", command])
+        .output()
+        .map_err(|e| io::Error::new(e.kind(), format!("failed to launch powershell: {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "powershell command failed (status {}). Requires Administrator privileges? stderr: {}, stdout: {}",
+                output.status,
+                stderr.trim(),
+                stdout.trim()
+            ),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+pub fn create_raw_device(
+    name: &str,
+    address: (u8, u8, u8, u8),
+    netmask: (u8, u8, u8, u8),
+    mtu: u16,
+) -> io::Result<Device> {
+    validate_interface_name(name)?;
     let wintun = if let Ok(path) = std::env::var("WINTUN_DLL_PATH") {
         unsafe { wintun::load_from_path(&path) }
             .map_err(|e| io::Error::new(io::ErrorKind::NotFound, format!("Failed to load WINTUN_DLL_PATH='{path}': {e}")))?
@@ -36,6 +77,12 @@ pub fn create_raw_device(name: &str, address: (u8, u8, u8, u8), netmask: (u8, u8
         std::net::IpAddr::V4(std::net::Ipv4Addr::new(netmask.0, netmask.1, netmask.2, netmask.3)),
         None
     ).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to configure Wintun IP/Netmask: {e}")))?;
+
+    let mtu_cmd = format!(
+        "Set-NetIPInterface -InterfaceAlias '{}' -AddressFamily IPv4 -NlMtuBytes {} -ErrorAction Stop",
+        name, mtu
+    );
+    run_powershell(&mtu_cmd)?;
 
     let session = adapter.start_session(wintun::MAX_RING_CAPACITY).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Failed to start Wintun session: {e}")))?;
     let session = Arc::new(session);
