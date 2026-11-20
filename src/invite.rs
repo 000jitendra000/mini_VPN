@@ -1,34 +1,94 @@
-//! Invite token codec and LAN IP auto-detection (Task 2A).
+//! Invite token codec and LAN IP auto-detection (Task 2A / Task 3A.1).
+//!
+//! Supports both Direct IPv4 (`0x04`) and Relay Room IPv4 (`0x05`) endpoint tokens
+//! under the unified `tvpn1:<base64url>` format.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use sha2::{Digest, Sha256};
 
 pub const INVITE_VERSION_1: u8 = 0x01;
-pub const ENDPOINT_TYPE_IPV4: u8 = 0x04;
-pub const RAW_INVITE_LEN: usize = 42;
+pub const ENDPOINT_TYPE_DIRECT_IPV4: u8 = 0x04;
+pub const ENDPOINT_TYPE_RELAY_IPV4: u8 = 0x05;
+
+pub const RAW_DIRECT_INVITE_LEN: usize = 42;
+pub const RAW_RELAY_INVITE_LEN: usize = 50;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InviteEndpoint {
+    Direct {
+        host_ip: Ipv4Addr,
+        port: u16,
+    },
+    Relay {
+        relay_ip: Ipv4Addr,
+        relay_port: u16,
+        room_id: [u8; 8],
+    },
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InviteCode {
-    pub host_ip: Ipv4Addr,
-    pub port: u16,
+    pub endpoint: InviteEndpoint,
     pub psk: [u8; 32],
 }
 
 impl InviteCode {
+    /// Convenience constructor for a direct peer-to-peer invite.
+    pub fn direct(host_ip: Ipv4Addr, port: u16, psk: [u8; 32]) -> Self {
+        InviteCode {
+            endpoint: InviteEndpoint::Direct { host_ip, port },
+            psk,
+        }
+    }
+
+    /// Convenience constructor for a relay room invite.
+    pub fn relay(relay_ip: Ipv4Addr, relay_port: u16, room_id: [u8; 8], psk: [u8; 32]) -> Self {
+        InviteCode {
+            endpoint: InviteEndpoint::Relay {
+                relay_ip,
+                relay_port,
+                room_id,
+            },
+            psk,
+        }
+    }
+
     /// Encode invite parameters into a `tvpn1:<base64url>` token.
     pub fn encode(&self) -> String {
-        let mut raw = [0u8; RAW_INVITE_LEN];
-        raw[0] = INVITE_VERSION_1;
-        raw[1] = ENDPOINT_TYPE_IPV4;
-        raw[2..6].copy_from_slice(&self.host_ip.octets());
-        raw[6..8].copy_from_slice(&self.port.to_be_bytes());
-        raw[8..40].copy_from_slice(&self.psk);
+        match &self.endpoint {
+            InviteEndpoint::Direct { host_ip, port } => {
+                let mut raw = [0u8; RAW_DIRECT_INVITE_LEN];
+                raw[0] = INVITE_VERSION_1;
+                raw[1] = ENDPOINT_TYPE_DIRECT_IPV4;
+                raw[2..6].copy_from_slice(&host_ip.octets());
+                raw[6..8].copy_from_slice(&port.to_be_bytes());
+                raw[8..40].copy_from_slice(&self.psk);
 
-        let checksum = Sha256::digest(&raw[0..40]);
-        raw[40..42].copy_from_slice(&checksum[0..2]);
+                let checksum = Sha256::digest(&raw[0..40]);
+                raw[40..42].copy_from_slice(&checksum[0..2]);
 
-        format!("tvpn1:{}", base64url_encode(&raw))
+                format!("tvpn1:{}", base64url_encode(&raw))
+            }
+            InviteEndpoint::Relay {
+                relay_ip,
+                relay_port,
+                room_id,
+            } => {
+                let mut raw = [0u8; RAW_RELAY_INVITE_LEN];
+                raw[0] = INVITE_VERSION_1;
+                raw[1] = ENDPOINT_TYPE_RELAY_IPV4;
+                raw[2..6].copy_from_slice(&relay_ip.octets());
+                raw[6..8].copy_from_slice(&relay_port.to_be_bytes());
+                raw[8..16].copy_from_slice(room_id);
+                raw[16..48].copy_from_slice(&self.psk);
+
+                let checksum = Sha256::digest(&raw[0..48]);
+                raw[48..50].copy_from_slice(&checksum[0..2]);
+
+                format!("tvpn1:{}", base64url_encode(&raw))
+            }
+        }
     }
 
     /// Decode a `tvpn1:<base64url>` token into `InviteCode`.
@@ -42,12 +102,8 @@ impl InviteCode {
         let decoded = base64url_decode(payload)
             .map_err(|e| format!("Invalid invite token base64url encoding: {e}"))?;
 
-        if decoded.len() != RAW_INVITE_LEN {
-            return Err(format!(
-                "Invalid invite token length: expected {} bytes, got {}",
-                RAW_INVITE_LEN,
-                decoded.len()
-            ));
+        if decoded.len() < 2 {
+            return Err("Invalid invite token: truncated payload".to_string());
         }
 
         let version = decoded[0];
@@ -56,25 +112,65 @@ impl InviteCode {
         }
 
         let endpoint_type = decoded[1];
-        if endpoint_type != ENDPOINT_TYPE_IPV4 {
-            return Err(format!("Unsupported endpoint type: {endpoint_type:#04x}"));
+        match endpoint_type {
+            ENDPOINT_TYPE_DIRECT_IPV4 => {
+                if decoded.len() != RAW_DIRECT_INVITE_LEN {
+                    return Err(format!(
+                        "Invalid direct invite token length: expected {} bytes, got {}",
+                        RAW_DIRECT_INVITE_LEN,
+                        decoded.len()
+                    ));
+                }
+
+                let host_ip = Ipv4Addr::new(decoded[2], decoded[3], decoded[4], decoded[5]);
+                let port = u16::from_be_bytes([decoded[6], decoded[7]]);
+                if port == 0 {
+                    return Err("Invalid invite token: port cannot be 0".to_string());
+                }
+
+                let mut psk = [0u8; 32];
+                psk.copy_from_slice(&decoded[8..40]);
+
+                let expected_checksum = Sha256::digest(&decoded[0..40]);
+                if &decoded[40..42] != &expected_checksum[0..2] {
+                    return Err("Invite token checksum verification failed (corrupted token or typo)".to_string());
+                }
+
+                Ok(InviteCode::direct(host_ip, port, psk))
+            }
+            ENDPOINT_TYPE_RELAY_IPV4 => {
+                if decoded.len() != RAW_RELAY_INVITE_LEN {
+                    return Err(format!(
+                        "Invalid relay invite token length: expected {} bytes, got {}",
+                        RAW_RELAY_INVITE_LEN,
+                        decoded.len()
+                    ));
+                }
+
+                let relay_ip = Ipv4Addr::new(decoded[2], decoded[3], decoded[4], decoded[5]);
+                let relay_port = u16::from_be_bytes([decoded[6], decoded[7]]);
+                if relay_port == 0 {
+                    return Err("Invalid relay invite token: relay port cannot be 0".to_string());
+                }
+
+                let mut room_id = [0u8; 8];
+                room_id.copy_from_slice(&decoded[8..16]);
+                if room_id == [0u8; 8] {
+                    return Err("Invalid relay invite token: room_id cannot be all zeros".to_string());
+                }
+
+                let mut psk = [0u8; 32];
+                psk.copy_from_slice(&decoded[16..48]);
+
+                let expected_checksum = Sha256::digest(&decoded[0..48]);
+                if &decoded[48..50] != &expected_checksum[0..2] {
+                    return Err("Invite token checksum verification failed (corrupted token or typo)".to_string());
+                }
+
+                Ok(InviteCode::relay(relay_ip, relay_port, room_id, psk))
+            }
+            _ => Err(format!("Unsupported endpoint type: {endpoint_type:#04x}")),
         }
-
-        let host_ip = Ipv4Addr::new(decoded[2], decoded[3], decoded[4], decoded[5]);
-        let port = u16::from_be_bytes([decoded[6], decoded[7]]);
-        if port == 0 {
-            return Err("Invalid invite token: port cannot be 0".to_string());
-        }
-
-        let mut psk = [0u8; 32];
-        psk.copy_from_slice(&decoded[8..40]);
-
-        let expected_checksum = Sha256::digest(&decoded[0..40]);
-        if &decoded[40..42] != &expected_checksum[0..2] {
-            return Err("Invite token checksum verification failed (corrupted token or typo)".to_string());
-        }
-
-        Ok(InviteCode { host_ip, port, psk })
     }
 }
 
@@ -240,11 +336,7 @@ mod tests {
 
     #[test]
     fn test_invite_code_round_trip() {
-        let invite = InviteCode {
-            host_ip: Ipv4Addr::new(192, 168, 1, 100),
-            port: 9001,
-            psk: [0x42; 32],
-        };
+        let invite = InviteCode::direct(Ipv4Addr::new(192, 168, 1, 100), 9001, [0x42; 32]);
 
         let token = invite.encode();
         assert!(token.starts_with("tvpn1:"));
@@ -255,12 +347,22 @@ mod tests {
     }
 
     #[test]
+    fn test_relay_invite_code_round_trip() {
+        let room_id = [0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF];
+        let invite = InviteCode::relay(Ipv4Addr::new(203, 0, 113, 50), 9000, room_id, [0x55; 32]);
+
+        let token = invite.encode();
+        assert!(token.starts_with("tvpn1:"));
+        // 50 bytes base64url = ceil(50 * 4 / 3) = 67 chars. Total length = 6 + 67 = 73
+        assert_eq!(token.len(), 6 + 67);
+
+        let decoded = InviteCode::decode(&token).unwrap();
+        assert_eq!(decoded, invite);
+    }
+
+    #[test]
     fn test_invite_code_whitespace_trimming() {
-        let invite = InviteCode {
-            host_ip: Ipv4Addr::new(10, 0, 0, 5),
-            port: 8080,
-            psk: [0xAB; 32],
-        };
+        let invite = InviteCode::direct(Ipv4Addr::new(10, 0, 0, 5), 8080, [0xAB; 32]);
 
         let token = invite.encode();
         let padded = format!("  \n\t {} \r\n ", token);
@@ -270,11 +372,7 @@ mod tests {
 
     #[test]
     fn test_invite_code_rejects_missing_prefix() {
-        let invite = InviteCode {
-            host_ip: Ipv4Addr::new(10, 0, 0, 5),
-            port: 8080,
-            psk: [0xAB; 32],
-        };
+        let invite = InviteCode::direct(Ipv4Addr::new(10, 0, 0, 5), 8080, [0xAB; 32]);
         let token = invite.encode();
         let without_prefix = &token[6..];
         assert!(InviteCode::decode(without_prefix).is_err());
@@ -283,13 +381,22 @@ mod tests {
 
     #[test]
     fn test_invite_code_rejects_corrupted_token() {
-        let invite = InviteCode {
-            host_ip: Ipv4Addr::new(10, 0, 0, 5),
-            port: 8080,
-            psk: [0xAB; 32],
-        };
+        let invite = InviteCode::direct(Ipv4Addr::new(10, 0, 0, 5), 8080, [0xAB; 32]);
         let token = invite.encode();
-        // Flip one character in the token payload
+        let mut chars: Vec<char> = token.chars().collect();
+        let last = chars.len() - 1;
+        chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
+        let corrupted: String = chars.into_iter().collect();
+
+        let err = InviteCode::decode(&corrupted).unwrap_err();
+        assert!(err.contains("checksum") || err.contains("unused bits"));
+    }
+
+    #[test]
+    fn test_relay_invite_code_rejects_corrupted_token() {
+        let room_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let invite = InviteCode::relay(Ipv4Addr::new(198, 51, 100, 1), 9000, room_id, [0x99; 32]);
+        let token = invite.encode();
         let mut chars: Vec<char> = token.chars().collect();
         let last = chars.len() - 1;
         chars[last] = if chars[last] == 'A' { 'B' } else { 'A' };
@@ -301,11 +408,7 @@ mod tests {
 
     #[test]
     fn test_invite_code_rejects_truncated_token() {
-        let invite = InviteCode {
-            host_ip: Ipv4Addr::new(10, 0, 0, 5),
-            port: 8080,
-            psk: [0xAB; 32],
-        };
+        let invite = InviteCode::direct(Ipv4Addr::new(10, 0, 0, 5), 8080, [0xAB; 32]);
         let token = invite.encode();
         let truncated = &token[..token.len() - 4];
         assert!(InviteCode::decode(truncated).is_err());
@@ -313,9 +416,9 @@ mod tests {
 
     #[test]
     fn test_invite_code_rejects_port_zero() {
-        let mut raw = [0u8; RAW_INVITE_LEN];
+        let mut raw = [0u8; RAW_DIRECT_INVITE_LEN];
         raw[0] = INVITE_VERSION_1;
-        raw[1] = ENDPOINT_TYPE_IPV4;
+        raw[1] = ENDPOINT_TYPE_DIRECT_IPV4;
         raw[2..6].copy_from_slice(&[10, 0, 0, 1]);
         raw[6..8].copy_from_slice(&0u16.to_be_bytes());
         raw[8..40].copy_from_slice(&[0x11; 32]);
@@ -325,5 +428,39 @@ mod tests {
         let token = format!("tvpn1:{}", base64url_encode(&raw));
         let err = InviteCode::decode(&token).unwrap_err();
         assert!(err.contains("port cannot be 0"));
+    }
+
+    #[test]
+    fn test_relay_invite_code_rejects_port_zero() {
+        let mut raw = [0u8; RAW_RELAY_INVITE_LEN];
+        raw[0] = INVITE_VERSION_1;
+        raw[1] = ENDPOINT_TYPE_RELAY_IPV4;
+        raw[2..6].copy_from_slice(&[10, 0, 0, 1]);
+        raw[6..8].copy_from_slice(&0u16.to_be_bytes());
+        raw[8..16].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        raw[16..48].copy_from_slice(&[0x22; 32]);
+        let checksum = Sha256::digest(&raw[0..48]);
+        raw[48..50].copy_from_slice(&checksum[0..2]);
+
+        let token = format!("tvpn1:{}", base64url_encode(&raw));
+        let err = InviteCode::decode(&token).unwrap_err();
+        assert!(err.contains("relay port cannot be 0"));
+    }
+
+    #[test]
+    fn test_relay_invite_code_rejects_zero_room_id() {
+        let mut raw = [0u8; RAW_RELAY_INVITE_LEN];
+        raw[0] = INVITE_VERSION_1;
+        raw[1] = ENDPOINT_TYPE_RELAY_IPV4;
+        raw[2..6].copy_from_slice(&[10, 0, 0, 1]);
+        raw[6..8].copy_from_slice(&9000u16.to_be_bytes());
+        raw[8..16].copy_from_slice(&[0u8; 8]);
+        raw[16..48].copy_from_slice(&[0x33; 32]);
+        let checksum = Sha256::digest(&raw[0..48]);
+        raw[48..50].copy_from_slice(&checksum[0..2]);
+
+        let token = format!("tvpn1:{}", base64url_encode(&raw));
+        let err = InviteCode::decode(&token).unwrap_err();
+        assert!(err.contains("room_id cannot be all zeros"));
     }
 }

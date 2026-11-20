@@ -6,6 +6,7 @@ pub mod dns;
 pub mod firewall;
 pub mod invite;
 pub mod protocol;
+pub mod rendezvous;
 pub mod routing;
 pub mod server;
 pub mod transport;

@@ -2,7 +2,7 @@ use std::env;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process;
 
-use tinyvpn::{client, config, crypto, dns, firewall, invite, protocol, routing, server, tun};
+use tinyvpn::{client, config, crypto, dns, firewall, invite, protocol, rendezvous, routing, server, tun};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -32,9 +32,10 @@ fn main() {
         "udp-client" => run_udp_client(program, &args, mode),
         "host" => run_host(program, &args),
         "join" => run_join(program, &args),
+        "relay" => run_relay(program, &args),
         other => {
             eprintln!(
-                "Unknown mode '{other}'. Expected 'host', 'join', 'udp-server', 'udp-client', 'server', 'client', 'tun', 'vpn-server', or 'vpn-client'."
+                "Unknown mode '{other}'. Expected 'host', 'join', 'relay', 'udp-server', 'udp-client', 'server', 'client', 'tun', 'vpn-server', or 'vpn-client'."
             );
             print_usage(program);
             process::exit(1);
@@ -125,11 +126,7 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
         },
     };
 
-    let invite_code = invite::InviteCode {
-        host_ip,
-        port: host_args.port,
-        psk,
-    };
+    let invite_code = invite::InviteCode::direct(host_ip, host_args.port, psk);
     let token = invite_code.encode();
 
     println!("============================================================");
@@ -305,7 +302,17 @@ fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
     let invite = invite::InviteCode::decode(&join_args.invite_token)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
-    let server_addr = format!("{}:{}", invite.host_ip, invite.port);
+    let (server_ip, server_port) = match invite.endpoint {
+        invite::InviteEndpoint::Direct { host_ip, port } => (host_ip, port),
+        invite::InviteEndpoint::Relay { .. } => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "relay invites are not yet wired into join (coming in Step 3B)",
+            ));
+        }
+    };
+
+    let server_addr = format!("{server_ip}:{server_port}");
     println!("Connecting to {server_addr} via invite token...");
 
     let mut routing_settings = config::ClientRoutingSettings {
@@ -358,6 +365,72 @@ fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
     let _dns_guard = dns::apply(&dns_config, tun::CLIENT_TUN_NAME)?;
 
     auth_client.start_relay(tun_device)
+}
+
+// ----------------------------------------------------------------------------
+// Relay subcommand (Task 3A.3)
+// ----------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayCliOptions {
+    pub port: u16,
+    pub bind_ip: IpAddr,
+}
+
+pub fn parse_relay_args(args: &[String]) -> Result<RelayCliOptions, String> {
+    let mut port = rendezvous::DEFAULT_RELAY_PORT;
+    let mut bind_ip = IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0));
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--port" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("Missing value for --port".to_string());
+                }
+                let p = args[i].parse::<u16>().map_err(|e| format!("Invalid --port: {e}"))?;
+                if p == 0 {
+                    return Err("Port cannot be 0".to_string());
+                }
+                port = p;
+            }
+            "--bind" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("Missing value for --bind".to_string());
+                }
+                let ip = args[i].parse::<IpAddr>().map_err(|e| format!("Invalid --bind: {e}"))?;
+                bind_ip = ip;
+            }
+            other => {
+                return Err(format!("Unknown option '{other}' for relay"));
+            }
+        }
+        i += 1;
+    }
+
+    Ok(RelayCliOptions { port, bind_ip })
+}
+
+fn run_relay(program: &str, args: &[String]) -> std::io::Result<()> {
+    let options = match parse_relay_args(&args[2..]) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            eprintln!("Usage: {program} relay [--port <PORT>] [--bind <IP>]");
+            process::exit(1);
+        }
+    };
+
+    let bind_addr = format!("{}:{}", options.bind_ip, options.port);
+    println!("============================================================");
+    println!("tiny-vpn blind relay server running on {bind_addr}");
+    println!("Zero-knowledge forwarding: no crypto keys, no root required.");
+    println!("Press Ctrl+C to stop.");
+    println!("============================================================");
+
+    rendezvous::run_relay_server(&bind_addr)
 }
 
 // ----------------------------------------------------------------------------
@@ -515,6 +588,7 @@ fn print_usage(program: &str) {
     eprintln!("Usage:");
     eprintln!("  {program} host [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>]  (Zero-config VPN server with invite token)");
     eprintln!("  {program} join <INVITE_TOKEN> [--mode full|split] [--no-dns]       (Zero-config VPN client)");
+    eprintln!("  {program} relay [--port <PORT>] [--bind <IP>]                     (Zero-knowledge blind relay & rendezvous server)");
     eprintln!("  {program} udp-server <address> [config-path]                      (Handshake-authenticated, encrypted TUN <-> UDP server)");
     eprintln!("  {program} udp-client <address> [config-path]                      (Handshake-authenticated, encrypted TUN <-> UDP client)");
     eprintln!("  {program} server <address>                                        (v0.1: raw TCP byte tunnel server)");
@@ -629,5 +703,36 @@ mod tests {
         assert!(parse_join_args(&["tvpn1:tok".to_string(), "--dns".to_string(), "not_an_ip".to_string()]).is_err());
         assert!(parse_join_args(&["tvpn1:tok".to_string(), "--unknown".to_string()]).is_err());
         assert!(parse_join_args(&["tvpn1:tok1".to_string(), "tvpn1:tok2".to_string()]).is_err()); // duplicate non-flag token
+    }
+
+    #[test]
+    fn test_parse_relay_args_defaults() {
+        let args: Vec<String> = vec![];
+        let options = parse_relay_args(&args).unwrap();
+        assert_eq!(options.port, rendezvous::DEFAULT_RELAY_PORT);
+        assert_eq!(options.bind_ip, IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)));
+    }
+
+    #[test]
+    fn test_parse_relay_args_custom() {
+        let args: Vec<String> = vec![
+            "--port".to_string(),
+            "9999".to_string(),
+            "--bind".to_string(),
+            "127.0.0.1".to_string(),
+        ];
+        let options = parse_relay_args(&args).unwrap();
+        assert_eq!(options.port, 9999);
+        assert_eq!(options.bind_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
+    }
+
+    #[test]
+    fn test_parse_relay_args_errors() {
+        assert!(parse_relay_args(&["--port".to_string()]).is_err());
+        assert!(parse_relay_args(&["--port".to_string(), "0".to_string()]).is_err());
+        assert!(parse_relay_args(&["--port".to_string(), "abc".to_string()]).is_err());
+        assert!(parse_relay_args(&["--bind".to_string()]).is_err());
+        assert!(parse_relay_args(&["--bind".to_string(), "invalid_ip".to_string()]).is_err());
+        assert!(parse_relay_args(&["--unknown".to_string()]).is_err());
     }
 }
