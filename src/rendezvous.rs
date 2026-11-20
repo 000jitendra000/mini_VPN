@@ -669,8 +669,10 @@ pub fn establish_via_relay(
 
         if received_probe && received_ack {
             let ack_msg = RendezvousMessage::PunchAck { room_id, role }.encode();
-            let _ = socket.send_to(&ack_msg, confirmed_peer);
-            let _ = socket.send_to(&ack_msg, confirmed_peer);
+            for _ in 0..3 {
+                let _ = socket.send_to(&ack_msg, confirmed_peer);
+                std::thread::sleep(Duration::from_millis(20));
+            }
             println!("{role:?}: direct P2P hole punch succeeded with {confirmed_peer}");
             return Ok(TunnelSocket::new_direct(socket, confirmed_peer));
         }

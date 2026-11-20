@@ -164,6 +164,119 @@ pub struct AuthenticatedServer {
     pub tunnel_config: protocol::TunnelConfig,
 }
 
+pub struct AuthenticatedTunnelServer {
+    pub tunnel: crate::rendezvous::TunnelSocket,
+    pub ciphers: crypto::SessionCiphers,
+    pub tunnel_config: protocol::TunnelConfig,
+}
+
+impl AuthenticatedTunnelServer {
+    pub fn tunnel_config(&self) -> protocol::TunnelConfig {
+        self.tunnel_config
+    }
+
+    pub fn tunnel(&self) -> &crate::rendezvous::TunnelSocket {
+        &self.tunnel
+    }
+
+    pub fn start_relay(self, tun_device: tun::PacketDevice) -> io::Result<()> {
+        let (mut tun_reader, mut tun_writer) = tun_device.split();
+        let upload_tunnel = self.tunnel.try_clone()?;
+        let server_to_client = self.ciphers.server_to_client;
+        let upload_thread = thread::spawn(move || {
+            transport::relay_tun_to_tunnel_session(
+                &mut tun_reader,
+                &upload_tunnel,
+                &server_to_client,
+                crypto::Direction::ServerToClient,
+            )
+        });
+
+        let download_result = transport::relay_tunnel_to_tun_session(
+            &self.tunnel,
+            &mut tun_writer,
+            &self.ciphers.client_to_server,
+            crypto::Direction::ClientToServer,
+        );
+
+        let download_result = match download_result {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted && routing::shutdown_requested() => {
+                println!("Server: shutdown requested, cleaning up");
+                Ok(())
+            }
+            other => other,
+        };
+
+        if download_result.is_ok() {
+            drop(upload_thread);
+        } else {
+            match upload_thread.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("Server TUN->Tunnel error: {e}"),
+                Err(_) => eprintln!("Server TUN->Tunnel thread panicked"),
+            }
+        }
+
+        download_result
+    }
+}
+
+pub fn wait_for_client_and_authenticate_tunnel(
+    tunnel: crate::rendezvous::TunnelSocket,
+    psk: [u8; crypto::KEY_SIZE],
+    tunnel_config: protocol::TunnelConfig,
+) -> io::Result<AuthenticatedTunnelServer> {
+    routing::install_shutdown_handler();
+
+    tunnel.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
+    let mut session = ServerSession::NoSession;
+    let mut buf = [0u8; transport::UDP_RECV_BUFFER_SIZE];
+
+    loop {
+        let (n, sender) = match tunnel.recv_vpn_packet(&mut buf) {
+            Ok(v) => v,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                if routing::shutdown_requested() {
+                    println!("Server: shutdown requested during authentication");
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown requested"));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let in_progress_randoms = match &session {
+            ServerSession::HandshakeInProgress { client_random, server_random, .. } => {
+                Some((*client_random, *server_random))
+            }
+            _ => None,
+        };
+
+        let action = handle_incoming_datagram(&mut session, sender, &buf[..n], &psk, &tunnel_config);
+
+        match action {
+            ServerAction::Reply(_addr, bytes) => {
+                tunnel.send_vpn_packet(&bytes)?;
+            }
+            ServerAction::EstablishSession(_peer, _server_to_client) => {
+                let (client_random, server_random) = in_progress_randoms.expect("session must have been in progress");
+                let ciphers = crypto::derive_session_ciphers(&psk, &client_random, &server_random);
+                return Ok(AuthenticatedTunnelServer {
+                    tunnel,
+                    ciphers,
+                    tunnel_config,
+                });
+            }
+            ServerAction::WriteToTun(_) => {}
+            ServerAction::Drop => {}
+        }
+    }
+}
+
 pub fn wait_for_client_and_authenticate(
     bind_address: &str,
     psk: [u8; crypto::KEY_SIZE],

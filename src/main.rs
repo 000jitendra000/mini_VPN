@@ -49,7 +49,7 @@ fn main() {
 }
 
 // ----------------------------------------------------------------------------
-// Host subcommand (Task 2D)
+// Host subcommand (Task 2D / 3B.4)
 // ----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,12 +57,16 @@ pub struct HostArgs {
     pub port: u16,
     pub nat_enabled: bool,
     pub advertised_ip: Option<Ipv4Addr>,
+    pub relay: Option<String>,
+    pub force_relay: bool,
 }
 
 pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
     let mut port: u16 = 9001;
     let mut nat_enabled: bool = true;
     let mut advertised_ip: Option<Ipv4Addr> = None;
+    let mut relay: Option<String> = None;
+    let mut force_relay: bool = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -89,6 +93,16 @@ pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
                 let ip = args[i].parse::<Ipv4Addr>().map_err(|e| format!("Invalid --ip: {e}"))?;
                 advertised_ip = Some(ip);
             }
+            "--relay" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("Missing value for --relay".to_string());
+                }
+                relay = Some(args[i].clone());
+            }
+            "--force-relay" => {
+                force_relay = true;
+            }
             other => {
                 return Err(format!("Unknown option '{other}' for host"));
             }
@@ -96,11 +110,44 @@ pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
         i += 1;
     }
 
+    if force_relay && relay.is_none() {
+        return Err("--force-relay requires --relay <HOST[:PORT]>".to_string());
+    }
+
     Ok(HostArgs {
         port,
         nat_enabled,
         advertised_ip,
+        relay,
+        force_relay,
     })
+}
+
+fn resolve_relay_addr(spec: &str) -> std::io::Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let full_spec = if spec.contains(':') {
+        spec.to_string()
+    } else {
+        format!("{}:{}", spec, rendezvous::DEFAULT_RELAY_PORT)
+    };
+
+    let addrs = full_spec.to_socket_addrs().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("failed to resolve relay address '{spec}': {e}"),
+        )
+    })?;
+
+    for addr in addrs {
+        if let std::net::SocketAddr::V4(v4) = addr {
+            return Ok(std::net::SocketAddr::V4(v4));
+        }
+    }
+
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AddrNotAvailable,
+        format!("no IPv4 address found for relay '{spec}'"),
+    ))
 }
 
 fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
@@ -108,10 +155,104 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error: {e}");
-            eprintln!("Usage: {program} host [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>]");
+            eprintln!("Usage: {program} host [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]");
             process::exit(1);
         }
     };
+
+    let address_plan = if cfg!(target_os = "windows") {
+        tun::TunnelAddressPlan::windows_ics_topology()
+    } else {
+        tun::TunnelAddressPlan::default_topology()
+    };
+
+    let (ca, cb, cc, cd) = address_plan.client_address;
+    let (sa, sb, sc, sd) = address_plan.server_address;
+    let (ma, mb, mc, md) = tun::VPN_TUN_NETMASK;
+    let tunnel_config = protocol::TunnelConfig {
+        client_ip: [ca, cb, cc, cd],
+        server_ip: [sa, sb, sc, sd],
+        netmask: [ma, mb, mc, md],
+        mtu: protocol::DEFAULT_TUN_MTU,
+    };
+
+    if let Some(relay_spec) = &host_args.relay {
+        let relay_addr = resolve_relay_addr(relay_spec)?;
+        let (relay_ip, relay_port) = match relay_addr {
+            std::net::SocketAddr::V4(v4) => (*v4.ip(), v4.port()),
+            _ => unreachable!(),
+        };
+
+        let psk = crypto::generate_random();
+        let room_id = rendezvous::generate_room_id();
+
+        let invite_code = invite::InviteCode::relay(relay_ip, relay_port, room_id, psk);
+        let token = invite_code.encode();
+
+        println!("============================================================");
+        println!("tiny-vpn host (relay-assisted) connecting via {relay_addr}");
+        println!("Share this command with the client (works across different networks):\n");
+        println!("  tiny-vpn join {token}\n");
+        println!("Waiting for client to join room... (Press Ctrl+C to stop)");
+        println!("============================================================");
+
+        routing::install_shutdown_handler();
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        let options = rendezvous::RendezvousOptions {
+            register_timeout: None,
+            punch_timeout: std::time::Duration::from_secs(3),
+            force_relay: host_args.force_relay,
+        };
+        let tunnel_socket = rendezvous::establish_via_relay(
+            socket,
+            relay_addr,
+            room_id,
+            rendezvous::PeerRole::Host,
+            options,
+        )?;
+
+        match tunnel_socket.mode() {
+            rendezvous::LinkMode::Direct => {
+                println!("[tiny-vpn] Link established: DIRECT P2P (UDP hole-punched to {})", tunnel_socket.remote_addr());
+            }
+            rendezvous::LinkMode::Relayed { .. } => {
+                println!("[tiny-vpn] Link established: ENCRYPTED RELAY FALLBACK via {relay_addr}");
+            }
+        }
+
+        let auth_server = server::wait_for_client_and_authenticate_tunnel(
+            tunnel_socket,
+            psk,
+            tunnel_config,
+        )?;
+
+        let tun_device = tun::create_device(
+            tun::SERVER_TUN_NAME,
+            address_plan.server_address,
+            tun::VPN_TUN_NETMASK,
+            tunnel_config.mtu,
+        )?;
+        let (a, b, c, d) = address_plan.server_address;
+        println!("Server TUN '{}' is up at {a}.{b}.{c}.{d}/24 with MTU {}", tun::SERVER_TUN_NAME, tunnel_config.mtu);
+
+        let mut _routing_guard = None;
+        if host_args.nat_enabled {
+            let routing_config = routing::RoutingConfig {
+                vpn_subnet: routing::cidr_from_address_and_netmask(
+                    address_plan.server_address,
+                    tun::VPN_TUN_NETMASK,
+                ),
+                tun_interface: tun::SERVER_TUN_NAME.to_string(),
+                outbound_interface: None,
+                address_plan: address_plan.clone(),
+            };
+            _routing_guard = Some(routing::apply(&routing_config)?);
+        } else {
+            println!("Server: routing/NAT is disabled (tunnel-only mode; no Internet access via this server)");
+        }
+
+        return auth_server.start_relay(tun_device);
+    }
 
     let psk = crypto::generate_random();
 
@@ -143,22 +284,6 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
             eprintln!("[WARN] You may need to manually allow inbound UDP port {} in your firewall.", host_args.port);
             None
         }
-    };
-
-    let address_plan = if cfg!(target_os = "windows") {
-        tun::TunnelAddressPlan::windows_ics_topology()
-    } else {
-        tun::TunnelAddressPlan::default_topology()
-    };
-
-    let (ca, cb, cc, cd) = address_plan.client_address;
-    let (sa, sb, sc, sd) = address_plan.server_address;
-    let (ma, mb, mc, md) = tun::VPN_TUN_NETMASK;
-    let tunnel_config = protocol::TunnelConfig {
-        client_ip: [ca, cb, cc, cd],
-        server_ip: [sa, sb, sc, sd],
-        netmask: [ma, mb, mc, md],
-        mtu: protocol::DEFAULT_TUN_MTU,
     };
 
     let bind_addr = format!("0.0.0.0:{}", host_args.port);
@@ -203,6 +328,7 @@ pub struct JoinArgs {
     pub routes: Vec<String>,
     pub dns_enabled: bool,
     pub dns_servers: Vec<IpAddr>,
+    pub force_relay: bool,
 }
 
 pub fn parse_join_args(args: &[String]) -> Result<JoinArgs, String> {
@@ -211,6 +337,7 @@ pub fn parse_join_args(args: &[String]) -> Result<JoinArgs, String> {
     let mut routes = Vec::new();
     let mut no_dns = false;
     let mut explicit_dns = Vec::new();
+    let mut force_relay = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -245,6 +372,9 @@ pub fn parse_join_args(args: &[String]) -> Result<JoinArgs, String> {
                 }
                 let ip = args[i].parse::<IpAddr>().map_err(|e| format!("Invalid --dns '{e}'"))?;
                 explicit_dns.push(ip);
+            }
+            "--force-relay" => {
+                force_relay = true;
             }
             other => {
                 if other.starts_with('-') {
@@ -286,6 +416,7 @@ pub fn parse_join_args(args: &[String]) -> Result<JoinArgs, String> {
         routes,
         dns_enabled,
         dns_servers,
+        force_relay,
     })
 }
 
@@ -294,26 +425,13 @@ fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error: {e}");
-            eprintln!("Usage: {program} join <INVITE_TOKEN> [--mode full|split] [--route <CIDR>]... [--no-dns] [--dns <IP>]...");
+            eprintln!("Usage: {program} join <INVITE_TOKEN> [--force-relay] [--mode full|split] [--route <CIDR>]... [--no-dns] [--dns <IP>]...");
             process::exit(1);
         }
     };
 
     let invite = invite::InviteCode::decode(&join_args.invite_token)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-
-    let (server_ip, server_port) = match invite.endpoint {
-        invite::InviteEndpoint::Direct { host_ip, port } => (host_ip, port),
-        invite::InviteEndpoint::Relay { .. } => {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "relay invites are not yet wired into join (coming in Step 3B)",
-            ));
-        }
-    };
-
-    let server_addr = format!("{server_ip}:{server_port}");
-    println!("Connecting to {server_addr} via invite token...");
 
     let mut routing_settings = config::ClientRoutingSettings {
         mode: join_args.routing_mode,
@@ -329,42 +447,117 @@ fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
         }
     }
 
-    let auth_client = client::authenticate(&server_addr, &invite.psk)?;
-    let server_cfg = *auth_client.tunnel_config();
-    println!(
-        "Client: received server-assigned tunnel config: client IP {}.{}.{}.{}, server IP {}.{}.{}.{}, netmask {}.{}.{}.{}, MTU {}",
-        server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3],
-        server_cfg.server_ip[0], server_cfg.server_ip[1], server_cfg.server_ip[2], server_cfg.server_ip[3],
-        server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3],
-        server_cfg.mtu,
-    );
+    match invite.endpoint {
+        invite::InviteEndpoint::Direct { host_ip, port } => {
+            let server_addr = format!("{host_ip}:{port}");
+            println!("Connecting to {server_addr} via invite token...");
 
-    let client_ip_tuple = (server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3]);
-    let netmask_tuple = (server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3]);
+            let auth_client = client::authenticate(&server_addr, &invite.psk)?;
+            let server_cfg = *auth_client.tunnel_config();
+            println!(
+                "Client: received server-assigned tunnel config: client IP {}.{}.{}.{}, server IP {}.{}.{}.{}, netmask {}.{}.{}.{}, MTU {}",
+                server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3],
+                server_cfg.server_ip[0], server_cfg.server_ip[1], server_cfg.server_ip[2], server_cfg.server_ip[3],
+                server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3],
+                server_cfg.mtu,
+            );
 
-    let tun_device = tun::create_device(
-        tun::CLIENT_TUN_NAME,
-        client_ip_tuple,
-        netmask_tuple,
-        server_cfg.mtu,
-    )?;
-    println!(
-        "Client TUN '{}' is up at {}.{}.{}.{}/24 with MTU {}",
-        tun::CLIENT_TUN_NAME,
-        client_ip_tuple.0, client_ip_tuple.1, client_ip_tuple.2, client_ip_tuple.3,
-        server_cfg.mtu
-    );
+            let client_ip_tuple = (server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3]);
+            let netmask_tuple = (server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3]);
 
-    let server_ip = auth_client.server_ip()?;
-    let _routing_guard = client::configure_client_routing(&routing_settings, server_ip)?;
+            let tun_device = tun::create_device(
+                tun::CLIENT_TUN_NAME,
+                client_ip_tuple,
+                netmask_tuple,
+                server_cfg.mtu,
+            )?;
+            println!(
+                "Client TUN '{}' is up at {}.{}.{}.{}/24 with MTU {}",
+                tun::CLIENT_TUN_NAME,
+                client_ip_tuple.0, client_ip_tuple.1, client_ip_tuple.2, client_ip_tuple.3,
+                server_cfg.mtu
+            );
 
-    let dns_config = dns::DnsConfig {
-        enabled: join_args.dns_enabled,
-        servers: join_args.dns_servers,
-    };
-    let _dns_guard = dns::apply(&dns_config, tun::CLIENT_TUN_NAME)?;
+            let server_ip = auth_client.server_ip()?;
+            let _routing_guard = client::configure_client_routing(&routing_settings, server_ip)?;
 
-    auth_client.start_relay(tun_device)
+            let dns_config = dns::DnsConfig {
+                enabled: join_args.dns_enabled,
+                servers: join_args.dns_servers,
+            };
+            let _dns_guard = dns::apply(&dns_config, tun::CLIENT_TUN_NAME)?;
+
+            auth_client.start_relay(tun_device)
+        }
+        invite::InviteEndpoint::Relay {
+            relay_ip,
+            relay_port,
+            room_id,
+        } => {
+            let relay_addr = std::net::SocketAddr::V4(std::net::SocketAddrV4::new(relay_ip, relay_port));
+            println!("Connecting via relay {relay_addr}...");
+
+            routing::install_shutdown_handler();
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+            let options = rendezvous::RendezvousOptions {
+                register_timeout: Some(std::time::Duration::from_secs(15)),
+                punch_timeout: std::time::Duration::from_secs(3),
+                force_relay: join_args.force_relay,
+            };
+            let tunnel_socket = rendezvous::establish_via_relay(
+                socket,
+                relay_addr,
+                room_id,
+                rendezvous::PeerRole::Client,
+                options,
+            )?;
+
+            match tunnel_socket.mode() {
+                rendezvous::LinkMode::Direct => {
+                    println!("[tiny-vpn] Link established: DIRECT P2P (UDP hole-punched to {})", tunnel_socket.remote_addr());
+                }
+                rendezvous::LinkMode::Relayed { .. } => {
+                    println!("[tiny-vpn] Link established: ENCRYPTED RELAY FALLBACK via {relay_addr}");
+                }
+            }
+
+            let (ciphers, server_cfg) = client::perform_handshake_tunnel(&tunnel_socket, &invite.psk)?;
+            println!(
+                "Client: received server-assigned tunnel config: client IP {}.{}.{}.{}, server IP {}.{}.{}.{}, netmask {}.{}.{}.{}, MTU {}",
+                server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3],
+                server_cfg.server_ip[0], server_cfg.server_ip[1], server_cfg.server_ip[2], server_cfg.server_ip[3],
+                server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3],
+                server_cfg.mtu,
+            );
+
+            let client_ip_tuple = (server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3]);
+            let netmask_tuple = (server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3]);
+
+            let tun_device = tun::create_device(
+                tun::CLIENT_TUN_NAME,
+                client_ip_tuple,
+                netmask_tuple,
+                server_cfg.mtu,
+            )?;
+            println!(
+                "Client TUN '{}' is up at {}.{}.{}.{}/24 with MTU {}",
+                tun::CLIENT_TUN_NAME,
+                client_ip_tuple.0, client_ip_tuple.1, client_ip_tuple.2, client_ip_tuple.3,
+                server_cfg.mtu
+            );
+
+            let endpoint_addr = tunnel_socket.remote_addr();
+            let _routing_guard = client::configure_client_routing(&routing_settings, endpoint_addr.ip())?;
+
+            let dns_config = dns::DnsConfig {
+                enabled: join_args.dns_enabled,
+                servers: join_args.dns_servers,
+            };
+            let _dns_guard = dns::apply(&dns_config, tun::CLIENT_TUN_NAME)?;
+
+            client::run_tunnel_client_relay(tunnel_socket, tun_device, ciphers)
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -586,8 +779,8 @@ fn optional_config_path(args: &[String], default: &str) -> String {
 
 fn print_usage(program: &str) {
     eprintln!("Usage:");
-    eprintln!("  {program} host [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>]  (Zero-config VPN server with invite token)");
-    eprintln!("  {program} join <INVITE_TOKEN> [--mode full|split] [--no-dns]       (Zero-config VPN client)");
+    eprintln!("  {program} host [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]  (Zero-config VPN server with invite token)");
+    eprintln!("  {program} join <INVITE_TOKEN> [--force-relay] [--mode full|split] [--no-dns]       (Zero-config VPN client)");
     eprintln!("  {program} relay [--port <PORT>] [--bind <IP>]                     (Zero-knowledge blind relay & rendezvous server)");
     eprintln!("  {program} udp-server <address> [config-path]                      (Handshake-authenticated, encrypted TUN <-> UDP server)");
     eprintln!("  {program} udp-client <address> [config-path]                      (Handshake-authenticated, encrypted TUN <-> UDP client)");
@@ -734,5 +927,31 @@ mod tests {
         assert!(parse_relay_args(&["--bind".to_string()]).is_err());
         assert!(parse_relay_args(&["--bind".to_string(), "invalid_ip".to_string()]).is_err());
         assert!(parse_relay_args(&["--unknown".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_parse_host_args_with_relay() {
+        let args = vec![
+            "--relay".to_string(),
+            "1.2.3.4:9000".to_string(),
+            "--force-relay".to_string(),
+        ];
+        let host_args = parse_host_args(&args).unwrap();
+        assert_eq!(host_args.relay, Some("1.2.3.4:9000".to_string()));
+        assert!(host_args.force_relay);
+
+        // --force-relay without --relay should fail
+        let args_err = vec!["--force-relay".to_string()];
+        assert!(parse_host_args(&args_err).is_err());
+    }
+
+    #[test]
+    fn test_parse_join_args_force_relay() {
+        let args = vec![
+            "tvpn1:dummy_token".to_string(),
+            "--force-relay".to_string(),
+        ];
+        let join_args = parse_join_args(&args).unwrap();
+        assert!(join_args.force_relay);
     }
 }

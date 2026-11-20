@@ -27,7 +27,7 @@
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, TcpStream, UdpSocket};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::config::{self, RoutingMode};
 use crate::crypto::{self, SessionCiphers};
@@ -419,4 +419,165 @@ pub fn configure_client_routing(
 
     let guard = routing::apply_client_routes(&plan)?;
     Ok(Some(guard))
+}
+
+pub fn perform_handshake_tunnel(
+    tunnel: &crate::rendezvous::TunnelSocket,
+    psk: &[u8; crypto::KEY_SIZE],
+) -> io::Result<(SessionCiphers, protocol::TunnelConfig)> {
+    let client_random = crypto::generate_random();
+    let init_bytes = protocol::HandshakeMessage::Init {
+        version: protocol::HANDSHAKE_VERSION,
+        client_random,
+    }
+    .encode();
+
+    tunnel.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut last_send = Instant::now() - Duration::from_secs(1);
+    let mut buf = [0u8; 512];
+
+    loop {
+        if routing::shutdown_requested() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown requested"));
+        }
+
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for handshake response",
+            ));
+        }
+
+        if last_send.elapsed() >= Duration::from_millis(500) {
+            tunnel.send_vpn_packet(&init_bytes)?;
+            last_send = Instant::now();
+        }
+
+        let n = match tunnel.recv_vpn_packet(&mut buf) {
+            Ok((n, _)) => n,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                if routing::shutdown_requested() {
+                    return Err(e);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let message = match protocol::UdpMessage::decode(&buf[..n]) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+
+        let (version, server_random, tunnel_config, tag) = match message {
+            protocol::UdpMessage::Handshake(protocol::HandshakeMessage::Response {
+                version,
+                server_random,
+                tunnel_config,
+                tag,
+            }) => (version, server_random, tunnel_config, tag),
+            _ => continue,
+        };
+
+        if version != protocol::HANDSHAKE_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported handshake version {version}"),
+            ));
+        }
+
+        let config_bytes = tunnel_config.encode();
+        let expected_tag = crypto::handshake_tag(
+            protocol::MSG_TYPE_HANDSHAKE_RESPONSE,
+            protocol::HANDSHAKE_VERSION,
+            psk,
+            &client_random,
+            &server_random,
+            &config_bytes,
+        );
+        if !crypto::verify_tag(&expected_tag, &tag) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "handshake authentication failed",
+            ));
+        }
+        println!("Client: handshake authenticated");
+
+        let session_ciphers = crypto::derive_session_ciphers(psk, &client_random, &server_random);
+
+        let client_tag = crypto::handshake_tag(
+            protocol::MSG_TYPE_HANDSHAKE_CONFIRM,
+            protocol::HANDSHAKE_VERSION,
+            psk,
+            &client_random,
+            &server_random,
+            &config_bytes,
+        );
+        let confirm_bytes = protocol::HandshakeMessage::Confirm { tag: client_tag }.encode();
+        tunnel.send_vpn_packet(&confirm_bytes)?;
+        std::thread::sleep(Duration::from_millis(20));
+        let _ = tunnel.send_vpn_packet(&confirm_bytes);
+
+        println!(
+            "Client: session established (fingerprints c->s={} s->c={})",
+            session_ciphers.client_to_server_fingerprint,
+            session_ciphers.server_to_client_fingerprint
+        );
+
+        return Ok((session_ciphers, tunnel_config));
+    }
+}
+
+pub fn run_tunnel_client_relay(
+    tunnel: crate::rendezvous::TunnelSocket,
+    tun_device: tun::PacketDevice,
+    ciphers: SessionCiphers,
+) -> io::Result<()> {
+    let (mut tun_reader, mut tun_writer) = tun_device.split();
+    let upload_tunnel = tunnel.try_clone()?;
+    let client_to_server = ciphers.client_to_server;
+
+    let upload_thread = thread::spawn(move || {
+        transport::relay_tun_to_tunnel_session(
+            &mut tun_reader,
+            &upload_tunnel,
+            &client_to_server,
+            crypto::Direction::ClientToServer,
+        )
+    });
+
+    let download_result = transport::relay_tunnel_to_tun_session(
+        &tunnel,
+        &mut tun_writer,
+        &ciphers.server_to_client,
+        crypto::Direction::ServerToClient,
+    );
+
+    let download_result = match download_result {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted && routing::shutdown_requested() => {
+            println!("Client: shutdown requested, cleaning up");
+            Ok(())
+        }
+        other => other,
+    };
+
+    match &download_result {
+        Ok(()) => {
+            drop(upload_thread);
+        }
+        Err(_) => match upload_thread.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("Client TUN->Tunnel error: {e}"),
+            Err(_) => eprintln!("Client TUN->Tunnel thread panicked"),
+        },
+    }
+
+    download_result
 }

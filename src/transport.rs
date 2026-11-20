@@ -268,3 +268,112 @@ pub fn relay_tun_to_udp_established(
         socket.send_to(&datagram, peer)?;
     }
 }
+
+/// Relay raw packets from TUN to TunnelSocket over an established session.
+pub fn relay_tun_to_tunnel_session(
+    tun_reader: &mut PacketReader,
+    tunnel: &crate::rendezvous::TunnelSocket,
+    cipher: &Cipher,
+    direction: Direction,
+) -> io::Result<()> {
+    let mut buf = [0u8; TUN_READ_BUFFER_SIZE];
+    loop {
+        let n = match tun_reader.read_packet(&mut buf) {
+            Ok(n) => n,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                if crate::routing::shutdown_requested() {
+                    return Ok(());
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        if n == 0 {
+            continue;
+        }
+
+        let frame = match Frame::data(buf[..n].to_vec()) {
+            Ok(frame) => frame,
+            Err(e) => {
+                eprintln!("Tunnel: dropping oversized TUN packet ({n} bytes): {e}");
+                continue;
+            }
+        };
+        let encoded = frame.encode();
+
+        let envelope = cipher.encrypt(direction, &encoded);
+        let datagram = protocol::encode_encrypted_data(&envelope);
+        tunnel.send_vpn_packet(&datagram)?;
+    }
+}
+
+/// Relay raw packets from TunnelSocket to TUN over an established session.
+pub fn relay_tunnel_to_tun_session(
+    tunnel: &crate::rendezvous::TunnelSocket,
+    tun_writer: &mut PacketWriter,
+    cipher: &Cipher,
+    direction: Direction,
+) -> io::Result<()> {
+    tunnel.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
+    let mut buf = [0u8; UDP_RECV_BUFFER_SIZE];
+
+    loop {
+        let (n, _src) = match tunnel.recv_vpn_packet(&mut buf) {
+            Ok(v) => v,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                if crate::routing::shutdown_requested() {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown requested"));
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        if n == 0 {
+            continue;
+        }
+
+        let message = match protocol::UdpMessage::decode(&buf[..n]) {
+            Ok(message) => message,
+            Err(e) => {
+                eprintln!("Tunnel: dropping malformed datagram ({n} bytes): {e}");
+                continue;
+            }
+        };
+
+        let body = match message {
+            protocol::UdpMessage::EncryptedData(body) => body,
+            protocol::UdpMessage::Handshake(_) => {
+                println!("Tunnel: dropping unexpected handshake message after session establishment");
+                continue;
+            }
+        };
+
+        let plaintext = match cipher.decrypt(direction, body) {
+            Ok(plaintext) => plaintext,
+            Err(e) => {
+                println!("Tunnel: dropped packet: {e}");
+                continue;
+            }
+        };
+
+        let frame = match Frame::decode(&plaintext) {
+            Ok(frame) => frame,
+            Err(e) => {
+                eprintln!("Tunnel: dropping malformed frame ({} bytes): {e}", plaintext.len());
+                continue;
+            }
+        };
+
+        tun_writer.write_packet(&frame.payload)?;
+    }
+}
