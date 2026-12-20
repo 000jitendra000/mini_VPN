@@ -3,7 +3,6 @@
 #![cfg_attr(not(target_os = "windows"), allow(dead_code))]
 
 use std::io;
-use std::process::Command;
 
 pub struct Guard {
     rule_name: String,
@@ -37,26 +36,26 @@ pub fn build_remove_rule_command(rule_name: &str) -> String {
     )
 }
 
+#[cfg(target_os = "windows")]
 fn run_powershell(command: &str) -> io::Result<String> {
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", command])
-        .output()
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to launch powershell: {e}")))?;
+    crate::win_cmd::run_powershell(command)
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "powershell command failed (status {}). Requires Administrator privileges? stderr: {}, stdout: {}",
-                output.status,
-                stderr.trim(),
-                stdout.trim()
-            ),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+#[cfg(not(target_os = "windows"))]
+fn run_powershell(_command: &str) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "PowerShell is only available on Windows",
+    ))
+}
+
+pub fn cleanup_stale_rules() -> io::Result<()> {
+    run_powershell(
+        "Get-NetFirewallRule -DisplayName 'tiny-vpn-*' -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue; \
+         Get-NetNat -Name 'tiny-vpn-nat-*' -ErrorAction SilentlyContinue | Remove-NetNat -Confirm:$false -ErrorAction SilentlyContinue; \
+         Get-WmiObject -Namespace root\\Microsoft\\HomeNet -Class HNet_ConnectionProperties -ErrorAction SilentlyContinue | Where-Object { $_.IsIcsPublic -or $_.IsIcsPrivate } | ForEach-Object { $_.IsIcsPublic = $false; $_.IsIcsPrivate = $false; try { [void]$_.Put() } catch {} }",
+    )
+    .map(|_| ())
 }
 
 pub fn allow_udp_port(port: u16) -> io::Result<Guard> {

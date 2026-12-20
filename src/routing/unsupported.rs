@@ -25,6 +25,10 @@ pub fn shutdown_requested() -> bool {
     false
 }
 
+pub fn request_shutdown() {}
+
+pub fn reset_shutdown_flag() {}
+
 pub fn current_route_to(_endpoint: &str) -> io::Result<super::RouteVia> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "Routing not implemented for this platform"))
 }

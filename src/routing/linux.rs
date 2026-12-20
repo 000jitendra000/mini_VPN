@@ -314,6 +314,14 @@ pub fn shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
 }
 
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn reset_shutdown_flag() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+}
+
 // ============================================================================
 // v0.8.5: client-side routing.
 // ============================================================================

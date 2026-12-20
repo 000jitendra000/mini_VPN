@@ -27,6 +27,12 @@ impl Device {
 
 impl Reader {
     pub fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self.0.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+
         use std::os::fd::AsRawFd;
         let fd = self.0.as_raw_fd();
         let mut pfd = libc::pollfd {
@@ -76,7 +82,20 @@ pub fn create_raw_device(
         platform_config.ensure_root_privileges(true);
     });
 
-    tun::create(&config).map_err(to_tun_error).map_err(io::Error::from).map(Device)
+    let dev = tun::create(&config)
+        .map_err(to_tun_error)
+        .map_err(io::Error::from)?;
+    {
+        use std::os::fd::AsRawFd;
+        let fd = dev.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
+    Ok(Device(dev))
 }
 
 /// Create a TUN interface and print info about every packet read from it.

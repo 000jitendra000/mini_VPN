@@ -28,7 +28,7 @@ pub enum InviteEndpoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InviteCode {
+pub struct  InviteCode {
     pub endpoint: InviteEndpoint,
     pub psk: [u8; 32],
 }
@@ -180,7 +180,16 @@ pub fn detect_local_ipv4() -> io::Result<Ipv4Addr> {
     let socket = UdpSocket::bind("0.0.0.0:0")?;
     socket.connect("8.8.8.8:80")?;
     match socket.local_addr()?.ip() {
-        IpAddr::V4(ipv4) => Ok(ipv4),
+        IpAddr::V4(ipv4) => {
+            let octets = ipv4.octets();
+            if octets[0] == 10 && octets[1] == 13 && octets[2] == 13 {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    format!("default route resolved to VPN tunnel IP {ipv4}, ignoring"),
+                ));
+            }
+            Ok(ipv4)
+        }
         IpAddr::V6(_) => Err(io::Error::new(
             io::ErrorKind::AddrNotAvailable,
             "local address is IPv6, expected IPv4",

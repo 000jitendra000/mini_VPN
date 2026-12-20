@@ -1,8 +1,11 @@
 use std::env;
+use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 use std::process;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
-use tinyvpn::{client, config, crypto, dns, firewall, invite, protocol, rendezvous, routing, server, tun};
+use tinyvpn::{client, config, crypto, dns, firewall, invite, p2p, protocol, rendezvous, routing, server, stun, transport, tun};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
@@ -55,18 +58,24 @@ fn main() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostArgs {
     pub port: u16,
+    pub port_explicit: bool,
     pub nat_enabled: bool,
     pub advertised_ip: Option<Ipv4Addr>,
     pub relay: Option<String>,
     pub force_relay: bool,
+    pub p2p: bool,
+    pub stun_server: Option<String>,
 }
 
 pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
     let mut port: u16 = 9001;
+    let mut port_explicit = false;
     let mut nat_enabled: bool = true;
     let mut advertised_ip: Option<Ipv4Addr> = None;
     let mut relay: Option<String> = None;
     let mut force_relay: bool = false;
+    let mut p2p: bool = false;
+    let mut stun_server: Option<String> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -81,6 +90,7 @@ pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
                     return Err("Port cannot be 0".to_string());
                 }
                 port = p;
+                port_explicit = true;
             }
             "--no-nat" => {
                 nat_enabled = false;
@@ -103,6 +113,16 @@ pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
             "--force-relay" => {
                 force_relay = true;
             }
+            "--p2p" => {
+                p2p = true;
+            }
+            "--stun" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("Missing value for --stun".to_string());
+                }
+                stun_server = Some(args[i].clone());
+            }
             other => {
                 return Err(format!("Unknown option '{other}' for host"));
             }
@@ -110,17 +130,94 @@ pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
         i += 1;
     }
 
+    if p2p && relay.is_some() {
+        return Err("Cannot combine --p2p with --relay".to_string());
+    }
+    if p2p && force_relay {
+        return Err("Cannot combine --p2p with --force-relay".to_string());
+    }
     if force_relay && relay.is_none() {
         return Err("--force-relay requires --relay <HOST[:PORT]>".to_string());
     }
 
     Ok(HostArgs {
         port,
+        port_explicit,
         nat_enabled,
         advertised_ip,
         relay,
         force_relay,
+        p2p,
+        stun_server,
     })
+}
+
+fn collect_p2p_candidates(
+    lan_ip: Option<Ipv4Addr>,
+    stun_addr: Option<std::net::SocketAddrV4>,
+    local_port: u16,
+) -> Vec<std::net::SocketAddrV4> {
+    let mut candidates = Vec::new();
+    if let Some(ip) = lan_ip {
+        let o = ip.octets();
+        if !(o[0] == 10 && o[1] == 13 && o[2] == 13) {
+            candidates.push(std::net::SocketAddrV4::new(ip, local_port));
+        }
+    }
+    if let Some(addr) = stun_addr {
+        if !candidates.contains(&addr) {
+            candidates.push(addr);
+        }
+    }
+    if candidates.is_empty() {
+        candidates.push(std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, local_port));
+    }
+    candidates
+}
+
+fn finish_tunnel_host(
+    tunnel_socket: rendezvous::TunnelSocket,
+    psk: [u8; crypto::KEY_SIZE],
+    tunnel_config: protocol::TunnelConfig,
+    address_plan: &tun::TunnelAddressPlan,
+    nat_enabled: bool,
+) -> std::io::Result<()> {
+    let auth_server = server::wait_for_client_and_authenticate_tunnel(
+        tunnel_socket,
+        psk,
+        tunnel_config,
+    )?;
+
+    let tun_device = tun::create_device(
+        tun::SERVER_TUN_NAME,
+        address_plan.server_address,
+        tun::VPN_TUN_NETMASK,
+        tunnel_config.mtu,
+    )?;
+    let (a, b, c, d) = address_plan.server_address;
+    println!(
+        "Server TUN '{}' is up at {a}.{b}.{c}.{d}/24 with MTU {}",
+        tun::SERVER_TUN_NAME,
+        tunnel_config.mtu
+    );
+
+    let mut _routing_guard = None;
+    if nat_enabled {
+        let routing_config = routing::RoutingConfig {
+            vpn_subnet: routing::cidr_from_address_and_netmask(
+                address_plan.server_address,
+                tun::VPN_TUN_NETMASK,
+            ),
+            tun_interface: tun::SERVER_TUN_NAME.to_string(),
+            outbound_interface: None,
+            address_plan: address_plan.clone(),
+        };
+        _routing_guard = Some(routing::apply(&routing_config)?);
+    } else {
+        println!("Server: routing/NAT is disabled (tunnel-only mode; no Internet access via this server)");
+    }
+
+    auth_server.start_relay(tun_device)
 }
 
 fn resolve_relay_addr(spec: &str) -> std::io::Result<std::net::SocketAddr> {
@@ -155,7 +252,7 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error: {e}");
-            eprintln!("Usage: {program} host [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]");
+            eprintln!("Usage: {program} host [--p2p [--stun <HOST[:PORT]>]] [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]");
             process::exit(1);
         }
     };
@@ -175,6 +272,177 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
         netmask: [ma, mb, mc, md],
         mtu: protocol::DEFAULT_TUN_MTU,
     };
+
+    if host_args.p2p {
+        routing::install_shutdown_handler();
+        let bind_addr = if host_args.port_explicit {
+            format!("0.0.0.0:{}", host_args.port)
+        } else {
+            "0.0.0.0:0".to_string()
+        };
+        let socket = std::net::UdpSocket::bind(&bind_addr)?;
+        transport::configure_udp_socket_buffers(&socket);
+        let local_port = socket.local_addr()?.port();
+
+        let _firewall_guard = match firewall::allow_udp_port(local_port) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("[WARN] Failed to configure firewall for UDP port {local_port}: {e}");
+                eprintln!("[WARN] You may need to manually allow inbound UDP port {local_port} in your firewall.");
+                None
+            }
+        };
+
+        let lan_ip = host_args
+            .advertised_ip
+            .or_else(|| invite::detect_local_ipv4().ok());
+        let custom_stun = host_args
+            .stun_server
+            .as_deref()
+            .map(|s| vec![s])
+            .unwrap_or_else(|| stun::DEFAULT_STUN_SERVERS.to_vec());
+        let discovery = stun::discover_public_endpoint(
+            &socket,
+            &custom_stun,
+            std::time::Duration::from_millis(1200),
+        );
+
+        println!(
+            "[tiny-vpn] P2P socket bound on 0.0.0.0:{local_port} (LAN IP: {})",
+            lan_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        );
+        match discovery.mapped_addr {
+            Some(addr) => {
+                println!("[tiny-vpn] STUN public endpoint: {addr} | NAT type: {}", discovery.nat_type);
+                if discovery.nat_type == stun::NatType::Symmetric {
+                    eprintln!("[WARN] Symmetric NAT detected. Direct P2P may fail if peer is also behind Symmetric NAT (use `host --relay` as fallback).");
+                }
+            }
+            None => {
+                println!("[tiny-vpn] STUN unreachable — operating in LAN-only P2P mode.");
+            }
+        }
+
+        let candidates = collect_p2p_candidates(lan_ip, discovery.mapped_addr, local_port);
+        println!(
+            "[tiny-vpn] Local advertised candidates: {}",
+            p2p::format_candidates(&candidates)
+        );
+        let psk = crypto::generate_random();
+        let offer_token = p2p::encode_offer(&p2p::P2pOffer { psk, candidates });
+
+        println!("============================================================");
+        println!("tiny-vpn serverless P2P host ready (no relay needed)");
+        println!("Step 1: Send this command to the client:\n");
+        println!("  tiny-vpn join {offer_token}\n");
+        println!("Step 2: Paste the client's reply code (tvpn2a:...) below and press Enter:");
+        println!("============================================================");
+
+        let stop_stun_keepalive = Arc::new(AtomicBool::new(false));
+        let stun_keepalive_handle = if !custom_stun.is_empty() && discovery.mapped_addr.is_some() {
+            let ka_socket = socket.try_clone()?;
+            let ka_server = custom_stun[0].to_string();
+            let stop_flag = Arc::clone(&stop_stun_keepalive);
+            Some(std::thread::spawn(move || {
+                let mut ticks = 0u32;
+                while !stop_flag.load(Ordering::Relaxed) && !routing::shutdown_requested() {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    ticks += 1;
+                    if ticks >= 25 {
+                        ticks = 0;
+                        stun::send_stun_keepalive(&ka_socket, &ka_server);
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
+        let answer = loop {
+            if routing::shutdown_requested() {
+                stop_stun_keepalive.store(true, Ordering::Relaxed);
+                if let Some(h) = stun_keepalive_handle {
+                    let _ = h.join();
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "shutdown requested",
+                ));
+            }
+            print!("> ");
+            let _ = std::io::stdout().flush();
+            let mut line = String::new();
+            let read_res = std::io::stdin().read_line(&mut line);
+            match read_res {
+                Ok(0) => {
+                    stop_stun_keepalive.store(true, Ordering::Relaxed);
+                    if let Some(h) = stun_keepalive_handle {
+                        let _ = h.join();
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "EOF reached while waiting for client reply code",
+                    ));
+                }
+                Ok(_) => match p2p::decode_answer(&line) {
+                    Ok(ans) if p2p::verify_session_tag(&psk, &ans.session_tag) => break ans,
+                    Ok(_) => {
+                        eprintln!("Error: reply code belongs to a different session (session tag mismatch). Please paste the matching tvpn2a:... code:");
+                    }
+                    Err(e) => {
+                        eprintln!("Error: {e}. Please paste a valid tvpn2a:... reply code:");
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    continue;
+                }
+                Err(e) => {
+                    stop_stun_keepalive.store(true, Ordering::Relaxed);
+                    if let Some(h) = stun_keepalive_handle {
+                        let _ = h.join();
+                    }
+                    return Err(e);
+                }
+            }
+        };
+
+        stop_stun_keepalive.store(true, Ordering::Relaxed);
+        if let Some(h) = stun_keepalive_handle {
+            let _ = h.join();
+        }
+
+        println!(
+            "[tiny-vpn] Punching remote candidates: {} (timeout {}s)...",
+            p2p::format_candidates(&answer.candidates),
+            p2p::HOST_PUNCH_TIMEOUT.as_secs()
+        );
+        let tunnel_socket = p2p::establish_direct_p2p(
+            socket,
+            &psk,
+            true,
+            &answer.candidates,
+            p2p::HOST_PUNCH_TIMEOUT,
+        )?;
+        println!(
+            "[tiny-vpn] Link established: DIRECT P2P to {}",
+            tunnel_socket.remote_addr()
+        );
+
+        let _keepalive_guard = p2p::KeepaliveGuard::start_for_tunnel(
+            &tunnel_socket,
+            p2p::compute_session_tag(&psk),
+        )?;
+
+        return finish_tunnel_host(
+            tunnel_socket,
+            psk,
+            tunnel_config,
+            &address_plan,
+            host_args.nat_enabled,
+        );
+    }
 
     if let Some(relay_spec) = &host_args.relay {
         let relay_addr = resolve_relay_addr(relay_spec)?;
@@ -198,6 +466,7 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
 
         routing::install_shutdown_handler();
         let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        transport::configure_udp_socket_buffers(&socket);
         let options = rendezvous::RendezvousOptions {
             register_timeout: None,
             punch_timeout: std::time::Duration::from_secs(3),
@@ -220,38 +489,13 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
             }
         }
 
-        let auth_server = server::wait_for_client_and_authenticate_tunnel(
+        return finish_tunnel_host(
             tunnel_socket,
             psk,
             tunnel_config,
-        )?;
-
-        let tun_device = tun::create_device(
-            tun::SERVER_TUN_NAME,
-            address_plan.server_address,
-            tun::VPN_TUN_NETMASK,
-            tunnel_config.mtu,
-        )?;
-        let (a, b, c, d) = address_plan.server_address;
-        println!("Server TUN '{}' is up at {a}.{b}.{c}.{d}/24 with MTU {}", tun::SERVER_TUN_NAME, tunnel_config.mtu);
-
-        let mut _routing_guard = None;
-        if host_args.nat_enabled {
-            let routing_config = routing::RoutingConfig {
-                vpn_subnet: routing::cidr_from_address_and_netmask(
-                    address_plan.server_address,
-                    tun::VPN_TUN_NETMASK,
-                ),
-                tun_interface: tun::SERVER_TUN_NAME.to_string(),
-                outbound_interface: None,
-                address_plan: address_plan.clone(),
-            };
-            _routing_guard = Some(routing::apply(&routing_config)?);
-        } else {
-            println!("Server: routing/NAT is disabled (tunnel-only mode; no Internet access via this server)");
-        }
-
-        return auth_server.start_relay(tun_device);
+            &address_plan,
+            host_args.nat_enabled,
+        );
     }
 
     let psk = crypto::generate_random();
@@ -329,6 +573,7 @@ pub struct JoinArgs {
     pub dns_enabled: bool,
     pub dns_servers: Vec<IpAddr>,
     pub force_relay: bool,
+    pub stun_server: Option<String>,
 }
 
 pub fn parse_join_args(args: &[String]) -> Result<JoinArgs, String> {
@@ -338,6 +583,7 @@ pub fn parse_join_args(args: &[String]) -> Result<JoinArgs, String> {
     let mut no_dns = false;
     let mut explicit_dns = Vec::new();
     let mut force_relay = false;
+    let mut stun_server = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -375,6 +621,13 @@ pub fn parse_join_args(args: &[String]) -> Result<JoinArgs, String> {
             }
             "--force-relay" => {
                 force_relay = true;
+            }
+            "--stun" => {
+                i += 1;
+                if i >= args.len() {
+                    return Err("Missing value for --stun".to_string());
+                }
+                stun_server = Some(args[i].clone());
             }
             other => {
                 if other.starts_with('-') {
@@ -417,7 +670,65 @@ pub fn parse_join_args(args: &[String]) -> Result<JoinArgs, String> {
         dns_enabled,
         dns_servers,
         force_relay,
+        stun_server,
     })
+}
+
+fn finish_tunnel_client(
+    tunnel_socket: rendezvous::TunnelSocket,
+    psk: &[u8; crypto::KEY_SIZE],
+    routing_settings: &config::ClientRoutingSettings,
+    dns_enabled: bool,
+    dns_servers: Vec<IpAddr>,
+) -> std::io::Result<()> {
+    let (ciphers, server_cfg) = client::perform_handshake_tunnel(&tunnel_socket, psk)?;
+    println!(
+        "Client: received server-assigned tunnel config: client IP {}.{}.{}.{}, server IP {}.{}.{}.{}, netmask {}.{}.{}.{}, MTU {}",
+        server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3],
+        server_cfg.server_ip[0], server_cfg.server_ip[1], server_cfg.server_ip[2], server_cfg.server_ip[3],
+        server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3],
+        server_cfg.mtu,
+    );
+
+    let client_ip_tuple = (
+        server_cfg.client_ip[0],
+        server_cfg.client_ip[1],
+        server_cfg.client_ip[2],
+        server_cfg.client_ip[3],
+    );
+    let netmask_tuple = (
+        server_cfg.netmask[0],
+        server_cfg.netmask[1],
+        server_cfg.netmask[2],
+        server_cfg.netmask[3],
+    );
+
+    let tun_device = tun::create_device(
+        tun::CLIENT_TUN_NAME,
+        client_ip_tuple,
+        netmask_tuple,
+        server_cfg.mtu,
+    )?;
+    println!(
+        "Client TUN '{}' is up at {}.{}.{}.{}/24 with MTU {}",
+        tun::CLIENT_TUN_NAME,
+        client_ip_tuple.0,
+        client_ip_tuple.1,
+        client_ip_tuple.2,
+        client_ip_tuple.3,
+        server_cfg.mtu
+    );
+
+    let endpoint_addr = tunnel_socket.remote_addr();
+    let _routing_guard = client::configure_client_routing(routing_settings, endpoint_addr.ip())?;
+
+    let dns_config = dns::DnsConfig {
+        enabled: dns_enabled,
+        servers: dns_servers,
+    };
+    let _dns_guard = dns::apply(&dns_config, tun::CLIENT_TUN_NAME)?;
+
+    client::run_tunnel_client_relay(tunnel_socket, tun_device, ciphers)
 }
 
 fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
@@ -425,13 +736,10 @@ fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error: {e}");
-            eprintln!("Usage: {program} join <INVITE_TOKEN> [--force-relay] [--mode full|split] [--route <CIDR>]... [--no-dns] [--dns <IP>]...");
+            eprintln!("Usage: {program} join <INVITE_TOKEN> [--force-relay] [--stun <HOST[:PORT]>] [--mode full|split] [--route <CIDR>]... [--no-dns] [--dns <IP>]...");
             process::exit(1);
         }
     };
-
-    let invite = invite::InviteCode::decode(&join_args.invite_token)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
     let mut routing_settings = config::ClientRoutingSettings {
         mode: join_args.routing_mode,
@@ -446,6 +754,98 @@ fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
             }
         }
     }
+
+    let trimmed_token = join_args.invite_token.trim();
+    if trimmed_token.starts_with(p2p::OFFER_PREFIX) {
+        let offer = p2p::decode_offer(trimmed_token)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+
+        routing::install_shutdown_handler();
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+        transport::configure_udp_socket_buffers(&socket);
+        let local_port = socket.local_addr()?.port();
+
+        let _firewall_guard = match firewall::allow_udp_port(local_port) {
+            Ok(g) => Some(g),
+            Err(e) => {
+                eprintln!("[WARN] Failed to configure firewall for UDP port {local_port}: {e}");
+                eprintln!("[WARN] You may need to manually allow inbound UDP port {local_port} in your firewall.");
+                None
+            }
+        };
+
+        let lan_ip = invite::detect_local_ipv4().ok();
+        let custom_stun = join_args
+            .stun_server
+            .as_deref()
+            .map(|s| vec![s])
+            .unwrap_or_else(|| stun::DEFAULT_STUN_SERVERS.to_vec());
+        let discovery = stun::discover_public_endpoint(
+            &socket,
+            &custom_stun,
+            std::time::Duration::from_millis(1200),
+        );
+
+        println!(
+            "[tiny-vpn] P2P socket bound on 0.0.0.0:{local_port} (LAN IP: {})",
+            lan_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "unknown".to_string())
+        );
+        if let Some(addr) = discovery.mapped_addr {
+            println!("[tiny-vpn] STUN public endpoint: {addr} | NAT type: {}", discovery.nat_type);
+        }
+
+        let candidates = collect_p2p_candidates(lan_ip, discovery.mapped_addr, local_port);
+        println!(
+            "[tiny-vpn] Local advertised candidates: {}",
+            p2p::format_candidates(&candidates)
+        );
+        let session_tag = p2p::compute_session_tag(&offer.psk);
+        let answer_token = p2p::encode_answer(&p2p::P2pAnswer {
+            session_tag,
+            candidates,
+        });
+
+        println!("============================================================");
+        println!("Send this reply code back to the host:\n");
+        println!("  {answer_token}\n");
+        println!(
+            "Punching direct connection to host (waiting up to {}s for host)...",
+            p2p::CLIENT_PUNCH_TIMEOUT.as_secs()
+        );
+        println!(
+            "Punching remote candidates: {} (timeout {}s)...",
+            p2p::format_candidates(&offer.candidates),
+            p2p::CLIENT_PUNCH_TIMEOUT.as_secs()
+        );
+        println!("============================================================");
+
+        let tunnel_socket = p2p::establish_direct_p2p(
+            socket,
+            &offer.psk,
+            false,
+            &offer.candidates,
+            p2p::CLIENT_PUNCH_TIMEOUT,
+        )?;
+        println!(
+            "[tiny-vpn] Link established: DIRECT P2P to {}",
+            tunnel_socket.remote_addr()
+        );
+
+        let _keepalive_guard = p2p::KeepaliveGuard::start_for_tunnel(&tunnel_socket, session_tag)?;
+
+        return finish_tunnel_client(
+            tunnel_socket,
+            &offer.psk,
+            &routing_settings,
+            join_args.dns_enabled,
+            join_args.dns_servers,
+        );
+    }
+
+    let invite = invite::InviteCode::decode(trimmed_token)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
 
     match invite.endpoint {
         invite::InviteEndpoint::Direct { host_ip, port } => {
@@ -499,6 +899,7 @@ fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
 
             routing::install_shutdown_handler();
             let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+            transport::configure_udp_socket_buffers(&socket);
             let options = rendezvous::RendezvousOptions {
                 register_timeout: Some(std::time::Duration::from_secs(15)),
                 punch_timeout: std::time::Duration::from_secs(3),
@@ -521,41 +922,13 @@ fn run_join(program: &str, args: &[String]) -> std::io::Result<()> {
                 }
             }
 
-            let (ciphers, server_cfg) = client::perform_handshake_tunnel(&tunnel_socket, &invite.psk)?;
-            println!(
-                "Client: received server-assigned tunnel config: client IP {}.{}.{}.{}, server IP {}.{}.{}.{}, netmask {}.{}.{}.{}, MTU {}",
-                server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3],
-                server_cfg.server_ip[0], server_cfg.server_ip[1], server_cfg.server_ip[2], server_cfg.server_ip[3],
-                server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3],
-                server_cfg.mtu,
-            );
-
-            let client_ip_tuple = (server_cfg.client_ip[0], server_cfg.client_ip[1], server_cfg.client_ip[2], server_cfg.client_ip[3]);
-            let netmask_tuple = (server_cfg.netmask[0], server_cfg.netmask[1], server_cfg.netmask[2], server_cfg.netmask[3]);
-
-            let tun_device = tun::create_device(
-                tun::CLIENT_TUN_NAME,
-                client_ip_tuple,
-                netmask_tuple,
-                server_cfg.mtu,
-            )?;
-            println!(
-                "Client TUN '{}' is up at {}.{}.{}.{}/24 with MTU {}",
-                tun::CLIENT_TUN_NAME,
-                client_ip_tuple.0, client_ip_tuple.1, client_ip_tuple.2, client_ip_tuple.3,
-                server_cfg.mtu
-            );
-
-            let endpoint_addr = tunnel_socket.remote_addr();
-            let _routing_guard = client::configure_client_routing(&routing_settings, endpoint_addr.ip())?;
-
-            let dns_config = dns::DnsConfig {
-                enabled: join_args.dns_enabled,
-                servers: join_args.dns_servers,
-            };
-            let _dns_guard = dns::apply(&dns_config, tun::CLIENT_TUN_NAME)?;
-
-            client::run_tunnel_client_relay(tunnel_socket, tun_device, ciphers)
+            finish_tunnel_client(
+                tunnel_socket,
+                &invite.psk,
+                &routing_settings,
+                join_args.dns_enabled,
+                join_args.dns_servers,
+            )
         }
     }
 }
@@ -779,8 +1152,8 @@ fn optional_config_path(args: &[String], default: &str) -> String {
 
 fn print_usage(program: &str) {
     eprintln!("Usage:");
-    eprintln!("  {program} host [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]  (Zero-config VPN server with invite token)");
-    eprintln!("  {program} join <INVITE_TOKEN> [--force-relay] [--mode full|split] [--no-dns]       (Zero-config VPN client)");
+    eprintln!("  {program} host [--p2p [--stun <HOST[:PORT]>]] [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]  (Zero-config VPN server)");
+    eprintln!("  {program} join <INVITE_TOKEN> [--force-relay] [--stun <HOST[:PORT]>] [--mode full|split] [--no-dns]  (Zero-config VPN client: tvpn1: or tvpn2o:)");
     eprintln!("  {program} relay [--port <PORT>] [--bind <IP>]                     (Zero-knowledge blind relay & rendezvous server)");
     eprintln!("  {program} udp-server <address> [config-path]                      (Handshake-authenticated, encrypted TUN <-> UDP server)");
     eprintln!("  {program} udp-client <address> [config-path]                      (Handshake-authenticated, encrypted TUN <-> UDP client)");
@@ -953,5 +1326,46 @@ mod tests {
         ];
         let join_args = parse_join_args(&args).unwrap();
         assert!(join_args.force_relay);
+    }
+
+    #[test]
+    fn test_parse_host_args_p2p() {
+        let args = vec![
+            "--p2p".to_string(),
+            "--stun".to_string(),
+            "stun.cloudflare.com:3478".to_string(),
+        ];
+        let host_args = parse_host_args(&args).unwrap();
+        assert!(host_args.p2p);
+        assert!(!host_args.port_explicit);
+        assert_eq!(
+            host_args.stun_server,
+            Some("stun.cloudflare.com:3478".to_string())
+        );
+
+        // --p2p conflicts with --relay and --force-relay
+        assert!(parse_host_args(&[
+            "--p2p".to_string(),
+            "--relay".to_string(),
+            "1.2.3.4:9000".to_string()
+        ])
+        .is_err());
+        assert!(parse_host_args(&["--p2p".to_string(), "--force-relay".to_string()]).is_err());
+        assert!(parse_host_args(&["--stun".to_string()]).is_err());
+    }
+
+    #[test]
+    fn test_parse_join_args_p2p_offer_and_stun() {
+        let args = vec![
+            "tvpn2o:dummy_offer".to_string(),
+            "--stun".to_string(),
+            "stun.l.google.com:19302".to_string(),
+        ];
+        let join_args = parse_join_args(&args).unwrap();
+        assert_eq!(join_args.invite_token, "tvpn2o:dummy_offer");
+        assert_eq!(
+            join_args.stun_server,
+            Some("stun.l.google.com:19302".to_string())
+        );
     }
 }

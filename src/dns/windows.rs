@@ -4,7 +4,6 @@
 
 use std::io;
 use std::net::IpAddr;
-use std::process::Command;
 
 pub struct Guard {
     tun_interface: String,
@@ -83,26 +82,17 @@ pub fn build_revert_command(interface: &str) -> io::Result<String> {
     ))
 }
 
+#[cfg(target_os = "windows")]
 fn run_powershell(command: &str) -> io::Result<String> {
-    let output = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", command])
-        .output()
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to launch powershell: {e}")))?;
+    crate::win_cmd::run_powershell(command)
+}
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "powershell command failed (status {}). Requires Administrator privileges? stderr: {}, stdout: {}",
-                output.status,
-                stderr.trim(),
-                stdout.trim()
-            ),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+#[cfg(not(target_os = "windows"))]
+fn run_powershell(_command: &str) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "PowerShell is only available on Windows",
+    ))
 }
 
 pub fn apply(config: &super::DnsConfig, tun_interface: &str) -> io::Result<Guard> {

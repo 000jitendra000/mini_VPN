@@ -238,7 +238,8 @@ pub fn wait_for_client_and_authenticate_tunnel(
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock
                     || e.kind() == io::ErrorKind::TimedOut
-                    || e.kind() == io::ErrorKind::Interrupted =>
+                    || e.kind() == io::ErrorKind::Interrupted
+                    || e.kind() == io::ErrorKind::ConnectionReset =>
             {
                 if routing::shutdown_requested() {
                     println!("Server: shutdown requested during authentication");
@@ -288,6 +289,7 @@ pub fn wait_for_client_and_authenticate(
     routing::install_shutdown_handler();
 
     let socket = UdpSocket::bind(bind_address)?;
+    transport::configure_udp_socket_buffers(&socket);
     socket.set_read_timeout(Some(std::time::Duration::from_millis(250)))?;
     println!("VPN UDP server listening on {bind_address}");
 
@@ -297,7 +299,12 @@ pub fn wait_for_client_and_authenticate(
     loop {
         let (n, sender) = match socket.recv_from(&mut buf) {
             Ok(v) => v,
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::Interrupted => {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted
+                    || e.kind() == io::ErrorKind::ConnectionReset =>
+            {
                 if routing::shutdown_requested() {
                     println!("Server: shutdown requested during authentication");
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "shutdown requested"));
@@ -333,46 +340,164 @@ impl AuthenticatedServer {
     pub fn start_relay(mut self, tun_device: tun::PacketDevice) -> io::Result<()> {
         let established_val = self.established_peer_and_rx_cipher.take().unwrap();
         let established = Arc::new(Mutex::new(Some(established_val)));
+        let session_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
 
         let (tun_reader, mut tun_writer) = tun_device.split();
 
         let upload_socket = self.socket.try_clone()?;
         let upload_established = Arc::clone(&established);
+        let upload_gen = Arc::clone(&session_gen);
         let upload_thread = thread::spawn(move || {
-            transport::relay_tun_to_udp_established(
+            transport::relay_tun_to_udp_established_with_gen(
                 tun_reader,
                 &upload_socket,
                 "Server",
                 upload_established,
+                upload_gen,
                 crypto::Direction::ServerToClient,
             )
         });
 
-        let mut buf = [0u8; transport::UDP_RECV_BUFFER_SIZE];
-        let loop_result: io::Result<()> = (|| loop {
-            let (n, sender) = match self.socket.recv_from(&mut buf) {
-                Ok(v) => v,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut || e.kind() == io::ErrorKind::Interrupted => {
-                    if routing::shutdown_requested() {
-                        println!("Server: shutdown requested, cleaning up");
+        let verbose = transport::verbose_packet_logging();
+        let handle_one_packet = |session: &mut ServerSession,
+                                 socket: &UdpSocket,
+                                 tun_writer: &mut tun::PacketWriter,
+                                 buf: &mut [u8],
+                                 sender: SocketAddr|
+         -> io::Result<()> {
+            let n = buf.len();
+            if n > 1 && buf[0] == protocol::MSG_TYPE_ENCRYPTED_DATA {
+                if let ServerSession::Established {
+                    peer,
+                    client_to_server,
+                } = session
+                {
+                    if *peer == sender {
+                        if verbose {
+                            println!("Server: UDP -> DECRYPT: {n} bytes");
+                        }
+                        let plaintext_len = match client_to_server
+                            .decrypt_in_place(crypto::Direction::ClientToServer, &mut buf[1..n])
+                        {
+                            Ok(plaintext) => plaintext.len(),
+                            Err(e) => {
+                                println!("Server: dropped packet: {e}");
+                                return Ok(());
+                            }
+                        };
+                        if verbose {
+                            println!("Server: DECRYPT -> FRAME: {plaintext_len} bytes");
+                        }
+                        let pt_start = 1 + crypto::COUNTER_SIZE;
+                        match protocol::decode_frame_payload_mut(
+                            &mut buf[pt_start..pt_start + plaintext_len],
+                        ) {
+                            Ok(payload) => {
+                                crate::mss::clamp_tcp_mss_ipv4(
+                                    payload,
+                                    crate::mss::DEFAULT_MAX_TCP_MSS,
+                                );
+                                if verbose {
+                                    println!("Server: FRAME -> TUN: {} byte payload", payload.len());
+                                }
+                                tun_writer.write_packet(payload)?;
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "Server: dropping malformed frame ({plaintext_len} bytes): {e}"
+                                );
+                            }
+                        }
                         return Ok(());
                     }
-                    continue;
                 }
-                Err(e) => return Err(e),
-            };
+            }
 
-            let action = handle_incoming_datagram(&mut self.session, sender, &buf[..n], &self.psk, &self.tunnel_config);
+            let action = handle_incoming_datagram(session, sender, buf, &self.psk, &self.tunnel_config);
 
             match action {
                 ServerAction::Reply(addr, bytes) => {
-                    self.socket.send_to(&bytes, addr)?;
+                    socket.send_to(&bytes, addr)?;
                 }
                 ServerAction::EstablishSession(peer, server_to_client) => {
                     *established.lock().unwrap() = Some((peer, server_to_client));
+                    session_gen.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
-                ServerAction::WriteToTun(payload) => tun_writer.write_packet(&payload)?,
+                ServerAction::WriteToTun(mut payload) => {
+                    crate::mss::clamp_tcp_mss_ipv4(&mut payload, crate::mss::DEFAULT_MAX_TCP_MSS);
+                    tun_writer.write_packet(&payload)?;
+                }
                 ServerAction::Drop => {}
+            }
+            Ok(())
+        };
+
+        let loop_result: io::Result<()> = (|| {
+            #[cfg(target_os = "linux")]
+            {
+                let mut batch_rx = crate::udp_batch::UdpBatchReceiver::new();
+                loop {
+                    let count = match batch_rx.recv_batch(&self.socket) {
+                        Ok(v) => v,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::TimedOut
+                                || e.kind() == io::ErrorKind::Interrupted
+                                || e.kind() == io::ErrorKind::ConnectionReset =>
+                        {
+                            if routing::shutdown_requested() {
+                                println!("Server: shutdown requested, cleaning up");
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                    for idx in 0..count {
+                        let (pkt, sender_opt) = batch_rx.packet_mut(idx);
+                        if let Some(sender) = sender_opt {
+                            handle_one_packet(
+                                &mut self.session,
+                                &self.socket,
+                                &mut tun_writer,
+                                pkt,
+                                sender,
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(target_os = "linux"))]
+            {
+                let mut buf = [0u8; transport::UDP_RECV_BUFFER_SIZE];
+                loop {
+                    let (n, sender) = match self.socket.recv_from(&mut buf) {
+                        Ok(v) => v,
+                        Err(e)
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                || e.kind() == io::ErrorKind::TimedOut
+                                || e.kind() == io::ErrorKind::Interrupted
+                                || e.kind() == io::ErrorKind::ConnectionReset =>
+                        {
+                            if routing::shutdown_requested() {
+                                println!("Server: shutdown requested, cleaning up");
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+
+                    handle_one_packet(
+                        &mut self.session,
+                        &self.socket,
+                        &mut tun_writer,
+                        &mut buf[..n],
+                        sender,
+                    )?;
+                }
             }
         })();
 
@@ -571,7 +696,10 @@ fn handle_incoming_datagram(
             };
             let _ = established_peer;
 
-            println!("Server: UDP -> DECRYPT: {} bytes", bytes.len());
+            let verbose = transport::verbose_packet_logging();
+            if verbose {
+                println!("Server: UDP -> DECRYPT: {} bytes", bytes.len());
+            }
             let plaintext = match client_to_server.decrypt(crypto::Direction::ClientToServer, body) {
                 Ok(plaintext) => plaintext,
                 Err(e) => {
@@ -579,11 +707,15 @@ fn handle_incoming_datagram(
                     return ServerAction::Drop;
                 }
             };
-            println!("Server: DECRYPT -> FRAME: {} bytes", plaintext.len());
+            if verbose {
+                println!("Server: DECRYPT -> FRAME: {} bytes", plaintext.len());
+            }
 
             match protocol::Frame::decode(&plaintext) {
                 Ok(frame) => {
-                    println!("Server: FRAME -> TUN: {} byte payload", frame.payload.len());
+                    if verbose {
+                        println!("Server: FRAME -> TUN: {} byte payload", frame.payload.len());
+                    }
                     ServerAction::WriteToTun(frame.payload)
                 }
                 Err(e) => {

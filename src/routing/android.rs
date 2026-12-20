@@ -41,3 +41,7 @@ pub fn install_shutdown_handler() {}
 pub fn shutdown_requested() -> bool {
     false // Shutdown natively interrupts standard FDs in JNI block instead of setting atomic flags via SIGINT handlers.
 }
+
+pub fn request_shutdown() {}
+
+pub fn reset_shutdown_flag() {}

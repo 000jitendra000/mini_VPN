@@ -335,6 +335,32 @@ impl RelayState {
             .retain(|_, entry| now.saturating_duration_since(entry.last_active) <= ttl);
         initial_len - self.rooms.len()
     }
+
+    /// Zero-allocation fast path for forwarding `MSG_RELAY_DATA` packets.
+    /// Validates header, updates room activity if sender matches host or client,
+    /// and returns the opposite peer's `SocketAddr`.
+    pub fn lookup_relay_target(
+        &mut self,
+        sender: SocketAddr,
+        datagram: &[u8],
+        now: Instant,
+    ) -> Option<SocketAddr> {
+        if datagram.len() <= RELAY_HEADER_SIZE || datagram[0] != MSG_RELAY_DATA {
+            return None;
+        }
+        let mut room_id = [0u8; 8];
+        room_id.copy_from_slice(&datagram[1..9]);
+        let room = self.rooms.get_mut(&room_id)?;
+        if Some(sender) == room.host {
+            room.last_active = now;
+            room.client
+        } else if Some(sender) == room.client {
+            room.last_active = now;
+            room.host
+        } else {
+            None
+        }
+    }
 }
 
 impl RendezvousMessage {
@@ -364,41 +390,130 @@ pub fn run_relay_server(bind_addr: &str) -> io::Result<()> {
     crate::routing::install_shutdown_handler();
 
     let socket = UdpSocket::bind(bind_addr)?;
+    crate::transport::configure_udp_socket_buffers(&socket);
     socket.set_read_timeout(Some(Duration::from_millis(250)))?;
     println!("Relay server bound to {}", socket.local_addr()?);
 
     let mut state = RelayState::new();
     let mut last_evict = Instant::now();
-    let mut buf = [0u8; 2048];
 
-    while !crate::routing::shutdown_requested() {
-        match socket.recv_from(&mut buf) {
-            Ok((n, src)) => {
-                let now = Instant::now();
-                let actions = state.handle_datagram(src, &buf[..n], now);
-                for action in actions {
-                    match action {
-                        RelayAction::Send { to, data } => {
-                            if let Err(e) = socket.send_to(&data, to) {
-                                eprintln!("Relay forwarding error to {to}: {e}");
+    #[cfg(target_os = "linux")]
+    {
+        let mut receiver = crate::udp_batch::UdpBatchReceiver::new();
+        let mut sender = crate::udp_batch::UdpBatchSender::new();
+        let dummy_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+
+        while !crate::routing::shutdown_requested() {
+            match receiver.recv_batch(&socket) {
+                Ok(count) => {
+                    let now = Instant::now();
+                    let mut targets: [(usize, SocketAddr); crate::udp_batch::BATCH_SIZE] =
+                        [(0, dummy_addr); crate::udp_batch::BATCH_SIZE];
+                    let mut forward_count = 0usize;
+
+                    for idx in 0..count {
+                        let (pkt, src_opt) = receiver.packet_mut(idx);
+                        let Some(src) = src_opt else { continue };
+                        if pkt.len() > RELAY_HEADER_SIZE && pkt[0] == MSG_RELAY_DATA {
+                            if let Some(target) = state.lookup_relay_target(src, pkt, now) {
+                                targets[forward_count] = (idx, target);
+                                forward_count += 1;
+                            }
+                        } else {
+                            let actions = state.handle_datagram(src, pkt, now);
+                            for action in actions {
+                                match action {
+                                    RelayAction::Send { to, data } => {
+                                        if let Err(e) = socket.send_to(&data, to) {
+                                            eprintln!("Relay forwarding error to {to}: {e}");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if forward_count > 0 {
+                        let mut entries: [(&[u8], SocketAddr); crate::udp_batch::BATCH_SIZE] =
+                            [(&[][..], dummy_addr); crate::udp_batch::BATCH_SIZE];
+                        for i in 0..forward_count {
+                            let (idx, target) = targets[i];
+                            entries[i] = (receiver.packet_bytes(idx), target);
+                        }
+                        if let Err(e) = sender.flush(&socket, &entries[..forward_count]) {
+                            eprintln!("Relay batch forwarding error: {e}");
+                        }
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted
+                        || e.kind() == io::ErrorKind::ConnectionReset => {}
+                Err(e) => eprintln!("Relay server socket error: {e}"),
+            }
+
+            if last_evict.elapsed() >= Duration::from_secs(10) {
+                let evicted = state.evict_expired(Instant::now(), Duration::from_secs(120));
+                if evicted > 0 {
+                    println!("Relay: evicted {evicted} expired room(s)");
+                }
+                last_evict = Instant::now();
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut buf = [0u8; 2048];
+        let mut now = Instant::now();
+        let mut pkt_counter: u32 = 0;
+
+        while !crate::routing::shutdown_requested() {
+            match socket.recv_from(&mut buf) {
+                Ok((n, src)) => {
+                    if (pkt_counter & 63) == 0 {
+                        now = Instant::now();
+                    }
+                    pkt_counter = pkt_counter.wrapping_add(1);
+                    if n > RELAY_HEADER_SIZE && buf[0] == MSG_RELAY_DATA {
+                        if let Some(target) = state.lookup_relay_target(src, &buf[..n], now) {
+                            if let Err(e) = socket.send_to(&buf[..n], target) {
+                                eprintln!("Relay forwarding error to {target}: {e}");
+                            }
+                        }
+                    } else {
+                        let actions = state.handle_datagram(src, &buf[..n], now);
+                        for action in actions {
+                            match action {
+                                RelayAction::Send { to, data } => {
+                                    if let Err(e) = socket.send_to(&data, to) {
+                                        eprintln!("Relay forwarding error to {to}: {e}");
+                                    }
+                                }
                             }
                         }
                     }
                 }
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut
+                        || e.kind() == io::ErrorKind::Interrupted
+                        || e.kind() == io::ErrorKind::ConnectionReset =>
+                {
+                    now = Instant::now();
+                }
+                Err(e) => eprintln!("Relay server socket error: {e}"),
             }
-            Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut => {}
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => eprintln!("Relay server socket error: {e}"),
-        }
 
-        if last_evict.elapsed() >= Duration::from_secs(10) {
-            let evicted = state.evict_expired(Instant::now(), Duration::from_secs(120));
-            if evicted > 0 {
-                println!("Relay: evicted {evicted} expired room(s)");
+            if last_evict.elapsed() >= Duration::from_secs(10) {
+                now = Instant::now();
+                let evicted = state.evict_expired(now, Duration::from_secs(120));
+                if evicted > 0 {
+                    println!("Relay: evicted {evicted} expired room(s)");
+                }
+                last_evict = now;
             }
-            last_evict = Instant::now();
         }
     }
 
@@ -465,6 +580,41 @@ impl TunnelSocket {
         self.socket.set_read_timeout(dur)
     }
 
+    pub(crate) fn as_udp_socket(&self) -> &UdpSocket {
+        &self.socket
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn unwrap_batch_packet<'a>(
+        &self,
+        buf: &'a mut [u8],
+        src: Option<SocketAddr>,
+    ) -> Option<&'a mut [u8]> {
+        match self.mode {
+            LinkMode::Direct => {
+                if !buf.is_empty() && (0x10..=0x18).contains(&buf[0]) {
+                    None
+                } else {
+                    Some(buf)
+                }
+            }
+            LinkMode::Relayed {
+                relay_addr,
+                room_id,
+            } => {
+                if src != Some(relay_addr)
+                    || buf.len() <= RELAY_HEADER_SIZE
+                    || buf[0] != MSG_RELAY_DATA
+                    || buf[1..9] != room_id
+                {
+                    None
+                } else {
+                    Some(&mut buf[RELAY_HEADER_SIZE..])
+                }
+            }
+        }
+    }
+
     pub fn send_vpn_packet(&self, vpn_payload: &[u8]) -> io::Result<usize> {
         match self.mode {
             LinkMode::Direct => self.socket.send_to(vpn_payload, self.remote_addr),
@@ -482,12 +632,103 @@ impl TunnelSocket {
         }
     }
 
+    /// Zero-allocation send helper. Expects `buf` to reserve the first
+    /// `RELAY_HEADER_SIZE` (9) bytes as headroom, with `vpn_payload_len` bytes
+    /// already written at `buf[RELAY_HEADER_SIZE..RELAY_HEADER_SIZE + vpn_payload_len]`.
+    pub fn send_prepared_packet(&self, buf: &mut [u8], vpn_payload_len: usize) -> io::Result<usize> {
+        let total_len = RELAY_HEADER_SIZE + vpn_payload_len;
+        assert!(
+            buf.len() >= total_len,
+            "send_prepared_packet buffer too small: have {}, need {}",
+            buf.len(),
+            total_len
+        );
+        match self.mode {
+            LinkMode::Direct => self
+                .socket
+                .send_to(&buf[RELAY_HEADER_SIZE..total_len], self.remote_addr),
+            LinkMode::Relayed {
+                relay_addr,
+                room_id,
+            } => {
+                buf[0] = MSG_RELAY_DATA;
+                buf[1..RELAY_HEADER_SIZE].copy_from_slice(&room_id);
+                self.socket.send_to(&buf[..total_len], relay_addr)?;
+                Ok(vpn_payload_len)
+            }
+        }
+    }
+
+    /// Zero-copy receive helper that reads directly into `buf` and returns a
+    /// mutable slice pointing past any relay header.
+    pub fn recv_vpn_packet_in_place<'a>(
+        &self,
+        buf: &'a mut [u8],
+    ) -> io::Result<(&'a mut [u8], SocketAddr)> {
+        match self.mode {
+            LinkMode::Direct => {
+                let (n, src) = match self.socket.recv_from(buf) {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "ignored connection reset",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
+                if n > 0 && (0x10..=0x18).contains(&buf[0]) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "ignored control packet",
+                    ));
+                }
+                Ok((&mut buf[..n], src))
+            }
+            LinkMode::Relayed {
+                relay_addr,
+                room_id,
+            } => {
+                let (n, src) = match self.socket.recv_from(buf) {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "ignored connection reset",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
+                if src != relay_addr
+                    || n <= RELAY_HEADER_SIZE
+                    || buf[0] != MSG_RELAY_DATA
+                    || buf[1..9] != room_id
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "ignored non-relay or mismatched datagram",
+                    ));
+                }
+                Ok((&mut buf[RELAY_HEADER_SIZE..n], relay_addr))
+            }
+        }
+    }
+
     pub fn recv_vpn_packet(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         match self.mode {
             LinkMode::Direct => {
-                let (n, src) = self.socket.recv_from(buf)?;
-                // Filter out any lingering rendezvous or punch control packets
-                if n > 0 && (0x10..=0x15).contains(&buf[0]) {
+                let (n, src) = match self.socket.recv_from(buf) {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "ignored connection reset",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
+                // Filter out any lingering rendezvous, punch, or keepalive control packets
+                if n > 0 && (0x10..=0x18).contains(&buf[0]) {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         "ignored control packet",
@@ -500,7 +741,16 @@ impl TunnelSocket {
                 room_id,
             } => {
                 let mut tmp = [0u8; 2048];
-                let (n, src) = self.socket.recv_from(&mut tmp)?;
+                let (n, src) = match self.socket.recv_from(&mut tmp) {
+                    Ok(v) => v,
+                    Err(e) if e.kind() == io::ErrorKind::ConnectionReset => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            "ignored connection reset",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
                 if src != relay_addr
                     || n <= RELAY_HEADER_SIZE
                     || tmp[0] != MSG_RELAY_DATA
@@ -1058,5 +1308,62 @@ mod tests {
 
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = relay_thread.join();
+    }
+
+    #[test]
+    fn test_relay_lookup_relay_target() {
+        let mut state = RelayState::new();
+        let now = Instant::now();
+        let room_id = [9, 8, 7, 6, 5, 4, 3, 2];
+        let host_addr: SocketAddr = "192.168.10.1:5000".parse().unwrap();
+        let client_addr: SocketAddr = "192.168.10.2:6000".parse().unwrap();
+        let stranger_addr: SocketAddr = "10.0.0.99:7000".parse().unwrap();
+
+        state.handle_datagram(
+            host_addr,
+            &RendezvousMessage::Register {
+                room_id,
+                role: PeerRole::Host,
+            }
+            .encode(),
+            now,
+        );
+        state.handle_datagram(
+            client_addr,
+            &RendezvousMessage::Register {
+                room_id,
+                role: PeerRole::Client,
+            }
+            .encode(),
+            now,
+        );
+
+        let relay_pkt = RendezvousMessage::RelayData {
+            room_id,
+            payload: vec![1, 2, 3, 4],
+        }
+        .encode();
+
+        assert_eq!(
+            state.lookup_relay_target(host_addr, &relay_pkt, now),
+            Some(client_addr)
+        );
+        assert_eq!(
+            state.lookup_relay_target(client_addr, &relay_pkt, now),
+            Some(host_addr)
+        );
+        assert_eq!(
+            state.lookup_relay_target(stranger_addr, &relay_pkt, now),
+            None
+        );
+
+        // Non-relay packet or truncated relay packet ignored
+        let empty_relay = [MSG_RELAY_DATA, 9, 8, 7, 6, 5, 4, 3, 2];
+        assert_eq!(
+            state.lookup_relay_target(host_addr, &empty_relay, now),
+            None
+        );
+        let ctrl_pkt = RendezvousMessage::RegisterAck { room_id }.encode();
+        assert_eq!(state.lookup_relay_target(host_addr, &ctrl_pkt, now), None);
     }
 }

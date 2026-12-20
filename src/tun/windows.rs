@@ -31,25 +31,7 @@ fn validate_interface_name(name: &str) -> io::Result<()> {
 }
 
 fn run_powershell(command: &str) -> io::Result<String> {
-    let output = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", command])
-        .output()
-        .map_err(|e| io::Error::new(e.kind(), format!("failed to launch powershell: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "powershell command failed (status {}). Requires Administrator privileges? stderr: {}, stdout: {}",
-                output.status,
-                stderr.trim(),
-                stdout.trim()
-            ),
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    crate::win_cmd::run_powershell(command)
 }
 
 #[cfg(has_embedded_wintun)]
@@ -158,23 +140,41 @@ impl Device {
     }
 }
 
+fn copy_wintun_packet(packet: wintun::Packet, buf: &mut [u8]) -> io::Result<usize> {
+    let bytes = packet.bytes();
+    let len = bytes.len();
+    if len > buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "packet larger than buffer",
+        ));
+    }
+    buf[..len].copy_from_slice(bytes);
+    Ok(len)
+}
+
+fn map_wintun_receive_error(err: wintun::Error) -> io::Error {
+    match err {
+        wintun::Error::ShuttingDown => {
+            io::Error::new(io::ErrorKind::Interrupted, "session shutting down")
+        }
+        e => io::Error::new(io::ErrorKind::Other, format!("Wintun receive error: {e}")),
+    }
+}
+
 impl Reader {
     pub fn read_packet(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // Lock-free fast path: drain already-queued packets from the Wintun ring
+        // without blocking on kernel event handles.
+        match self.session.try_receive() {
+            Ok(Some(packet)) => return copy_wintun_packet(packet, buf),
+            Ok(None) => {}
+            Err(err) => return Err(map_wintun_receive_error(err)),
+        }
+
         match self.session.receive_blocking() {
-            Ok(packet) => {
-                let bytes = packet.bytes();
-                let len = bytes.len();
-                if len > buf.len() {
-                    return Err(io::Error::new(io::ErrorKind::InvalidData, "packet larger than buffer"));
-                }
-                buf[..len].copy_from_slice(bytes);
-                Ok(len)
-            }
-            Err(wintun::Error::ShuttingDown) => {
-                // Return EOF-like or interrupted when shutting down properly
-                Err(io::Error::new(io::ErrorKind::Interrupted, "session shutting down"))
-            }
-            Err(e) => Err(io::Error::new(io::ErrorKind::Other, format!("Wintun receive error: {e}"))),
+            Ok(packet) => copy_wintun_packet(packet, buf),
+            Err(err) => Err(map_wintun_receive_error(err)),
         }
     }
 }
@@ -183,12 +183,30 @@ impl Writer {
     pub fn write_packet(&mut self, buf: &[u8]) -> io::Result<()> {
         let size = buf.len();
         if size > u16::MAX as usize {
-             return Err(io::Error::new(io::ErrorKind::InvalidInput, "packet too big for wintun"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packet too big for wintun",
+            ));
         }
-        let mut packet = self.session.allocate_send_packet(size as u16).map_err(|e| io::Error::new(io::ErrorKind::Other, format!("Wintun alloc error: {e}")))?;
-        packet.bytes_mut().copy_from_slice(buf);
-        self.session.send_packet(packet);
-        Ok(())
+        match self.session.allocate_send_packet(size as u16) {
+            Ok(mut packet) => {
+                packet.bytes_mut().copy_from_slice(buf);
+                self.session.send_packet(packet);
+                Ok(())
+            }
+            // Ring buffer temporarily full under download burst: drop this packet
+            // cleanly like a standard NIC TX queue so TCP congestion control backs off.
+            Err(wintun::Error::Io(ref io_err))
+                if io_err.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_BUFFER_OVERFLOW as i32) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("Wintun alloc error: {e}"),
+            )),
+        }
     }
 }
 

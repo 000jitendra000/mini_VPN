@@ -172,14 +172,31 @@ fn perform_handshake(socket: &UdpSocket, psk: &[u8; crypto::KEY_SIZE]) -> io::Re
     socket.send(&init.encode())?;
     println!("Client: handshake started");
 
-    socket.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
+    let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut buf = [0u8; transport::UDP_RECV_BUFFER_SIZE];
-    let n = socket.recv(&mut buf).map_err(|e| match e.kind() {
-        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
-            io::Error::new(io::ErrorKind::TimedOut, "timed out waiting for handshake response")
+    let n = loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for handshake response",
+            ));
         }
-        _ => e,
-    })?;
+        socket.set_read_timeout(Some(deadline - now))?;
+        match socket.recv(&mut buf) {
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => continue,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out waiting for handshake response",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
+    };
 
     let message = protocol::UdpMessage::decode(&buf[..n]).map_err(|e| {
         io::Error::new(io::ErrorKind::InvalidData, format!("malformed handshake response: {e}"))
@@ -284,6 +301,7 @@ pub fn authenticate_with_socket(socket: UdpSocket, server_address: &str, psk: &[
     // skipping cleanup.
     routing::install_shutdown_handler();
 
+    transport::configure_udp_socket_buffers(&socket);
     socket.connect(server_address)?;
     println!(
         "UDP socket bound to {} and connected to server at {server_address}",
@@ -377,6 +395,17 @@ pub fn configure_client_routing(
     settings: &config::ClientRoutingSettings,
     server_ip: IpAddr,
 ) -> io::Result<Option<routing::ClientRouteGuard>> {
+    configure_client_routing_with_log(settings, server_ip, |_| {})
+}
+
+pub fn configure_client_routing_with_log<F>(
+    settings: &config::ClientRoutingSettings,
+    server_ip: IpAddr,
+    mut log: F,
+) -> io::Result<Option<routing::ClientRouteGuard>>
+where
+    F: FnMut(String),
+{
     if settings.mode == RoutingMode::Disabled {
         return Ok(None);
     }
@@ -397,6 +426,16 @@ pub fn configure_client_routing(
     // host's genuine pre-VPN route to the server -- exactly what the
     // server-endpoint exception (full-tunnel mode) needs to pin to.
     let server_route = routing::current_route_to(&server_ip_str)?;
+    let bypass_msg = match &server_route {
+        routing::RouteVia::Gateway { gateway, device } => {
+            format!("Resolved bypass route {server_ip_str}/32 via gateway {gateway} on '{device}'")
+        }
+        routing::RouteVia::Device(device) => {
+            format!("Resolved bypass route {server_ip_str}/32 on-link via '{device}'")
+        }
+    };
+    println!("Client: {bypass_msg}");
+    log(bypass_msg);
 
     let mode = match settings.mode {
         RoutingMode::Disabled => unreachable!("handled above"),
@@ -458,7 +497,8 @@ pub fn perform_handshake_tunnel(
             Ok((n, _)) => n,
             Err(e)
                 if e.kind() == io::ErrorKind::WouldBlock
-                    || e.kind() == io::ErrorKind::TimedOut =>
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::ConnectionReset =>
             {
                 continue;
             }

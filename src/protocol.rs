@@ -117,49 +117,10 @@ impl Frame {
     /// datagram -- so trailing bytes after a well-formed frame are treated
     /// as corruption rather than "the start of the next frame".
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        if bytes.len() < HEADER_SIZE {
-            return Err(ProtocolError::TruncatedFrame {
-                have: bytes.len(),
-                need: HEADER_SIZE,
-            });
-        }
-
-        if !bytes.starts_with(&MAGIC) {
-            return Err(ProtocolError::InvalidMagic {
-                found: [bytes[0], bytes[1]],
-            });
-        }
-
+        let expected_total = validate_frame_header(bytes)?;
         let version = bytes[2];
-        if version != VERSION {
-            return Err(ProtocolError::UnsupportedVersion { found: version });
-        }
-
         let frame_type = FrameType::from_byte(bytes[3])
-            .ok_or(ProtocolError::UnsupportedFrameType { found: bytes[3] })?;
-
-        let payload_len = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
-        if payload_len > MAX_PAYLOAD_SIZE {
-            return Err(ProtocolError::InvalidPayloadLength {
-                declared: payload_len,
-                max: MAX_PAYLOAD_SIZE,
-            });
-        }
-
-        let expected_total = HEADER_SIZE + payload_len;
-        if bytes.len() < expected_total {
-            return Err(ProtocolError::TruncatedFrame {
-                have: bytes.len(),
-                need: expected_total,
-            });
-        }
-        if bytes.len() > expected_total {
-            return Err(ProtocolError::ExtraBytes {
-                have: bytes.len(),
-                expected: expected_total,
-            });
-        }
-
+            .expect("validate_frame_header checked frame_type");
         let payload = bytes[HEADER_SIZE..expected_total].to_vec();
 
         Ok(Frame {
@@ -168,6 +129,92 @@ impl Frame {
             payload,
         })
     }
+}
+
+fn validate_frame_header(bytes: &[u8]) -> Result<usize, ProtocolError> {
+    if bytes.len() < HEADER_SIZE {
+        return Err(ProtocolError::TruncatedFrame {
+            have: bytes.len(),
+            need: HEADER_SIZE,
+        });
+    }
+
+    if !bytes.starts_with(&MAGIC) {
+        return Err(ProtocolError::InvalidMagic {
+            found: [bytes[0], bytes[1]],
+        });
+    }
+
+    let version = bytes[2];
+    if version != VERSION {
+        return Err(ProtocolError::UnsupportedVersion { found: version });
+    }
+
+    let _frame_type = FrameType::from_byte(bytes[3])
+        .ok_or(ProtocolError::UnsupportedFrameType { found: bytes[3] })?;
+
+    let payload_len = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    if payload_len > MAX_PAYLOAD_SIZE {
+        return Err(ProtocolError::InvalidPayloadLength {
+            declared: payload_len,
+            max: MAX_PAYLOAD_SIZE,
+        });
+    }
+
+    let expected_total = HEADER_SIZE + payload_len;
+    if bytes.len() < expected_total {
+        return Err(ProtocolError::TruncatedFrame {
+            have: bytes.len(),
+            need: expected_total,
+        });
+    }
+    if bytes.len() > expected_total {
+        return Err(ProtocolError::ExtraBytes {
+            have: bytes.len(),
+            expected: expected_total,
+        });
+    }
+
+    Ok(expected_total)
+}
+
+/// Write a `FrameType::Data` 6-byte header (`MAGIC | VERSION | TYPE | LEN`)
+/// into `header_out[..HEADER_SIZE]` and return `HEADER_SIZE + payload_len`.
+pub fn write_data_frame_header(
+    header_out: &mut [u8],
+    payload_len: usize,
+) -> Result<usize, ProtocolError> {
+    if payload_len > MAX_PAYLOAD_SIZE {
+        return Err(ProtocolError::PayloadTooLarge {
+            len: payload_len,
+            max: MAX_PAYLOAD_SIZE,
+        });
+    }
+    assert!(
+        header_out.len() >= HEADER_SIZE,
+        "write_data_frame_header buffer too small: have {}, need {}",
+        header_out.len(),
+        HEADER_SIZE
+    );
+    header_out[0..2].copy_from_slice(&MAGIC);
+    header_out[2] = VERSION;
+    header_out[3] = FrameType::Data.to_byte();
+    header_out[4..6].copy_from_slice(&(payload_len as u16).to_be_bytes());
+    Ok(HEADER_SIZE + payload_len)
+}
+
+/// Validate a complete frame in `bytes` and return the borrowed payload slice
+/// with zero heap allocation.
+pub fn decode_frame_payload<'a>(bytes: &'a [u8]) -> Result<&'a [u8], ProtocolError> {
+    let expected_total = validate_frame_header(bytes)?;
+    Ok(&bytes[HEADER_SIZE..expected_total])
+}
+
+/// Validate a complete frame in `bytes` and return a mutable borrowed payload
+/// slice with zero heap allocation (used for in-place RX TCP MSS clamping).
+pub fn decode_frame_payload_mut<'a>(bytes: &'a mut [u8]) -> Result<&'a mut [u8], ProtocolError> {
+    let expected_total = validate_frame_header(bytes)?;
+    Ok(&mut bytes[HEADER_SIZE..expected_total])
 }
 
 /// Errors returned while decoding (or building) a frame.
@@ -948,6 +995,66 @@ mod tests {
         assert!(matches!(
             UdpMessage::decode(&[]),
             Err(HandshakeError::TooShort { .. })
+        ));
+    }
+
+    #[test]
+    fn write_data_frame_header_and_decode_frame_payload_round_trip() {
+        let payload = sample_ipv4_packet();
+        let expected = Frame::data(payload.clone()).unwrap().encode();
+
+        let mut buf = vec![0u8; HEADER_SIZE + payload.len()];
+        buf[HEADER_SIZE..].copy_from_slice(&payload);
+        let total_len = write_data_frame_header(&mut buf[..HEADER_SIZE], payload.len()).unwrap();
+        assert_eq!(total_len, expected.len());
+        assert_eq!(buf, expected);
+
+        let decoded = decode_frame_payload(&buf).unwrap();
+        assert_eq!(decoded, payload.as_slice());
+
+        // Reject invalid magic
+        let mut bad_magic = buf.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(matches!(
+            decode_frame_payload(&bad_magic),
+            Err(ProtocolError::InvalidMagic { .. })
+        ));
+
+        // Reject unsupported version
+        let mut bad_ver = buf.clone();
+        bad_ver[2] = 0x99;
+        assert!(matches!(
+            decode_frame_payload(&bad_ver),
+            Err(ProtocolError::UnsupportedVersion { .. })
+        ));
+
+        // Reject unsupported frame type
+        let mut bad_type = buf.clone();
+        bad_type[3] = 0x99;
+        assert!(matches!(
+            decode_frame_payload(&bad_type),
+            Err(ProtocolError::UnsupportedFrameType { .. })
+        ));
+
+        // Reject truncated
+        assert!(matches!(
+            decode_frame_payload(&buf[..buf.len() - 1]),
+            Err(ProtocolError::TruncatedFrame { .. })
+        ));
+
+        // Reject extra trailing byte
+        let mut extra = buf.clone();
+        extra.push(0);
+        assert!(matches!(
+            decode_frame_payload(&extra),
+            Err(ProtocolError::ExtraBytes { .. })
+        ));
+
+        // Reject oversized payload header write
+        let mut hdr = [0u8; HEADER_SIZE];
+        assert!(matches!(
+            write_data_frame_header(&mut hdr, MAX_PAYLOAD_SIZE + 1),
+            Err(ProtocolError::PayloadTooLarge { .. })
         ));
     }
 }

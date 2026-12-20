@@ -45,3 +45,13 @@ pub fn allow_udp_port(port: u16) -> io::Result<FirewallGuard> {
     let _inner = unsupported::allow_udp_port(port)?;
     Ok(FirewallGuard { _inner })
 }
+
+#[cfg(target_os = "windows")]
+pub fn cleanup_stale_rules() -> io::Result<()> {
+    windows::cleanup_stale_rules()
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn cleanup_stale_rules() -> io::Result<()> {
+    Ok(())
+}

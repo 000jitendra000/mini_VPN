@@ -83,6 +83,40 @@ pub fn shutdown_requested() -> bool {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
+pub fn request_shutdown() {
+    unsupported::request_shutdown()
+}
+#[cfg(target_os = "android")]
+pub fn request_shutdown() {
+    android::request_shutdown()
+}
+#[cfg(target_os = "windows")]
+pub fn request_shutdown() {
+    windows::request_shutdown()
+}
+#[cfg(target_os = "linux")]
+pub fn request_shutdown() {
+    linux::request_shutdown()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
+pub fn reset_shutdown_flag() {
+    unsupported::reset_shutdown_flag()
+}
+#[cfg(target_os = "android")]
+pub fn reset_shutdown_flag() {
+    android::reset_shutdown_flag()
+}
+#[cfg(target_os = "windows")]
+pub fn reset_shutdown_flag() {
+    windows::reset_shutdown_flag()
+}
+#[cfg(target_os = "linux")]
+pub fn reset_shutdown_flag() {
+    linux::reset_shutdown_flag()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "android")))]
 pub fn current_route_to(endpoint: &str) -> io::Result<RouteVia> {
     unsupported::current_route_to(endpoint)
 }
@@ -227,6 +261,45 @@ pub enum ClientRoutingMode {
 pub enum RouteVia {
     Device(String),
     Gateway { gateway: String, device: String },
+}
+
+/// Parse `Find-NetRoute`'s `<NextHop>|<InterfaceAlias>` output for the
+/// `MSFT_NetRoute` object into a [`RouteVia`]. Pure and platform-independent
+/// so Windows route parsing is unit-testable on Linux.
+pub fn parse_find_net_route_output(ip: &str, out: &str) -> io::Result<RouteVia> {
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("No route found to {ip}"),
+        ));
+    }
+
+    let parts: Vec<&str> = trimmed.split('|').collect();
+    if parts.len() != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Unexpected output from Find-NetRoute: {trimmed}"),
+        ));
+    }
+
+    let next_hop = parts[0].trim();
+    let interface_alias = parts[1].trim();
+    if interface_alias.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Missing interface alias in Find-NetRoute output: {trimmed}"),
+        ));
+    }
+
+    if next_hop.is_empty() || next_hop == "0.0.0.0" || next_hop == "::" {
+        Ok(RouteVia::Device(interface_alias.to_string()))
+    } else {
+        Ok(RouteVia::Gateway {
+            gateway: next_hop.to_string(),
+            device: interface_alias.to_string(),
+        })
+    }
 }
 
 /// One route the client should add.
@@ -563,5 +636,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(plan.routes.len(), 3);
+    }
+
+    #[test]
+    fn parse_find_net_route_output_gateway() {
+        let via = parse_find_net_route_output("203.0.113.10", "10.11.0.1|Wi-Fi\r\n").unwrap();
+        assert_eq!(
+            via,
+            RouteVia::Gateway {
+                gateway: "10.11.0.1".to_string(),
+                device: "Wi-Fi".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_find_net_route_output_on_link_device() {
+        let via = parse_find_net_route_output("10.11.100.65", "0.0.0.0|Wi-Fi").unwrap();
+        assert_eq!(via, RouteVia::Device("Wi-Fi".to_string()));
+
+        let via_empty = parse_find_net_route_output("10.11.100.65", "|Wi-Fi").unwrap();
+        assert_eq!(via_empty, RouteVia::Device("Wi-Fi".to_string()));
     }
 }

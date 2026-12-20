@@ -76,8 +76,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chacha20poly1305::aead::rand_core::RngCore;
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng, Payload};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, OsRng, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -274,6 +274,75 @@ impl Cipher {
                 },
             )
             .map_err(|_| CryptoError::AuthenticationFailed)
+    }
+
+    /// Encrypt `buf[COUNTER_SIZE..COUNTER_SIZE + plaintext_len]` in place,
+    /// writing the 8-byte counter prefix into `buf[..COUNTER_SIZE]` and the
+    /// 16-byte authentication tag immediately after the ciphertext.
+    ///
+    /// Returns the total envelope length (`COUNTER_SIZE + plaintext_len + TAG_SIZE`).
+    pub fn encrypt_in_place(
+        &self,
+        direction: Direction,
+        buf: &mut [u8],
+        plaintext_len: usize,
+    ) -> usize {
+        let total_len = COUNTER_SIZE + plaintext_len + TAG_SIZE;
+        assert!(
+            buf.len() >= total_len,
+            "encrypt_in_place buffer too small: have {}, need {}",
+            buf.len(),
+            total_len
+        );
+
+        let counter = self.send_counter.fetch_add(1, Ordering::Relaxed);
+        let counter_bytes = counter.to_be_bytes();
+        buf[..COUNTER_SIZE].copy_from_slice(&counter_bytes);
+        let nonce = build_nonce(direction, counter);
+
+        let tag = self
+            .cipher
+            .encrypt_in_place_detached(
+                &nonce,
+                &counter_bytes,
+                &mut buf[COUNTER_SIZE..COUNTER_SIZE + plaintext_len],
+            )
+            .expect("ChaCha20Poly1305 encryption cannot fail for well-formed inputs");
+
+        buf[COUNTER_SIZE + plaintext_len..total_len].copy_from_slice(&tag);
+        total_len
+    }
+
+    /// Decrypt and authenticate an envelope (`counter || ciphertext || tag`)
+    /// in place, returning the borrowed plaintext slice on success.
+    pub fn decrypt_in_place<'a>(
+        &self,
+        direction: Direction,
+        envelope: &'a mut [u8],
+    ) -> Result<&'a [u8], CryptoError> {
+        if envelope.len() < COUNTER_SIZE + TAG_SIZE {
+            return Err(CryptoError::TruncatedEnvelope {
+                have: envelope.len(),
+                need: COUNTER_SIZE + TAG_SIZE,
+            });
+        }
+
+        let counter_bytes: [u8; COUNTER_SIZE] = envelope[..COUNTER_SIZE]
+            .try_into()
+            .expect("slice length checked above");
+        let counter = u64::from_be_bytes(counter_bytes);
+        let nonce = build_nonce(direction, counter);
+
+        let tag_offset = envelope.len() - TAG_SIZE;
+        let (head, tag_bytes) = envelope.split_at_mut(tag_offset);
+        let ciphertext = &mut head[COUNTER_SIZE..];
+        let tag = Tag::from_slice(tag_bytes);
+
+        self.cipher
+            .decrypt_in_place_detached(&nonce, &counter_bytes, ciphertext, tag)
+            .map_err(|_| CryptoError::AuthenticationFailed)?;
+
+        Ok(&envelope[COUNTER_SIZE..tag_offset])
     }
 }
 
@@ -833,5 +902,80 @@ mod tests {
         assert_eq!(&envelope_a[..COUNTER_SIZE], &envelope_b[..COUNTER_SIZE]);
         // ...but the ciphertexts differ, because the keys differ.
         assert_ne!(envelope_a, envelope_b);
+    }
+
+    #[test]
+    fn encrypt_in_place_matches_encrypt_byte_for_byte() {
+        let key = test_key(0xAB);
+        let cipher_alloc = Cipher::new(key);
+        let cipher_in_place = Cipher::new(key);
+
+        for direction in [Direction::ClientToServer, Direction::ServerToClient] {
+            for payload in [&[][..], b"hello world", &[0x5A; 1386][..]] {
+                let expected = cipher_alloc.encrypt(direction, payload);
+
+                let mut buf = vec![0u8; COUNTER_SIZE + payload.len() + TAG_SIZE];
+                buf[COUNTER_SIZE..COUNTER_SIZE + payload.len()].copy_from_slice(payload);
+                let written = cipher_in_place.encrypt_in_place(direction, &mut buf, payload.len());
+                assert_eq!(written, expected.len());
+                assert_eq!(&buf[..written], expected.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn decrypt_in_place_round_trips_and_rejects_tampering() {
+        let key = test_key(0xCD);
+        let cipher = Cipher::new(key);
+        let payload = b"in-place round-trip payload bytes";
+
+        let mut buf = vec![0u8; COUNTER_SIZE + payload.len() + TAG_SIZE];
+        buf[COUNTER_SIZE..COUNTER_SIZE + payload.len()].copy_from_slice(payload);
+        let len = cipher.encrypt_in_place(Direction::ClientToServer, &mut buf, payload.len());
+
+        // Round-trip decrypt
+        let mut valid_copy = buf[..len].to_vec();
+        let decrypted = cipher
+            .decrypt_in_place(Direction::ClientToServer, &mut valid_copy)
+            .unwrap();
+        assert_eq!(decrypted, payload);
+
+        // Wrong direction fails
+        let mut wrong_dir = buf[..len].to_vec();
+        assert!(matches!(
+            cipher.decrypt_in_place(Direction::ServerToClient, &mut wrong_dir),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Tampered counter fails
+        let mut bad_counter = buf[..len].to_vec();
+        bad_counter[0] ^= 0x01;
+        assert!(matches!(
+            cipher.decrypt_in_place(Direction::ClientToServer, &mut bad_counter),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Tampered ciphertext fails
+        let mut bad_ct = buf[..len].to_vec();
+        bad_ct[COUNTER_SIZE] ^= 0x80;
+        assert!(matches!(
+            cipher.decrypt_in_place(Direction::ClientToServer, &mut bad_ct),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Tampered tag fails
+        let mut bad_tag = buf[..len].to_vec();
+        bad_tag[len - 1] ^= 0x01;
+        assert!(matches!(
+            cipher.decrypt_in_place(Direction::ClientToServer, &mut bad_tag),
+            Err(CryptoError::AuthenticationFailed)
+        ));
+
+        // Truncated envelope fails
+        let mut short = vec![0u8; COUNTER_SIZE + TAG_SIZE - 1];
+        assert!(matches!(
+            cipher.decrypt_in_place(Direction::ClientToServer, &mut short),
+            Err(CryptoError::TruncatedEnvelope { .. })
+        ));
     }
 }
