@@ -1,10 +1,20 @@
-use crate::routing::{RoutingConfig};
+use crate::routing::RoutingConfig;
 use std::io;
+use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-// On Android, routing is managed natively via Kotlin `Builder.addRoute()` before FD establishment.
-// The Rust side explicitly does NOT execute route side-effects.
+// On Android, kernel VPN routing is managed natively via Kotlin `Builder.addRoute()`
+// before FD establishment. The Rust side does not execute OS route side-effects.
+// For CLI / Termux hosts using `--userspace-nat`, we still install a real `SIGINT`
+// handler so Ctrl+C exits cleanly and prints final NAT statistics.
 
-/// No-op server route guard. Server target is outside the immediate scope for Stage 5.
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sigint(_signal: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+/// No-op server route guard. Server kernel NAT is not used on Android.
 pub struct Guard;
 pub struct ClientRouteGuard;
 
@@ -36,12 +46,24 @@ pub fn apply_client_routes(_plan: &crate::routing::ClientRoutingPlan) -> io::Res
     Ok(ClientRouteGuard)
 }
 
-pub fn install_shutdown_handler() {}
-
-pub fn shutdown_requested() -> bool {
-    false // Shutdown natively interrupts standard FDs in JNI block instead of setting atomic flags via SIGINT handlers.
+pub fn install_shutdown_handler() {
+    unsafe {
+        let mut action: libc::sigaction = mem::zeroed();
+        action.sa_sigaction = handle_sigint as *const () as usize;
+        action.sa_flags = 0; // deliberately not SA_RESTART
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+    }
 }
 
-pub fn request_shutdown() {}
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
 
-pub fn reset_shutdown_flag() {}
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+pub fn reset_shutdown_flag() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+}
