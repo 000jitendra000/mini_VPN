@@ -25,3 +25,6 @@ pub(crate) mod udp_batch;
 
 #[cfg(target_os = "android")]
 pub mod android;
+
+#[cfg(any(target_os = "android", test))]
+pub mod android_jni;
