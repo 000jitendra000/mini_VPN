@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.TinyVpnDark" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B1120</item>
+        <item name="android:colorBackground">#0B1120</item>
+        <item name="android:statusBarColor">#0F172A</item>
+        <item name="android:navigationBarColor">#0B1120</item>
+        <item name="android:textColorPrimary">#F1F5F9</item>
+        <item name="android:textColorSecondary">#94A3B8</item>
+    </style>
+</resources>
