@@ -1,9 +1,11 @@
-//! Pure-Rust userspace TCP NAT proxy table (Phase 3 clean-path).
+//! Pure-Rust userspace TCP NAT proxy table (Phase 4 hardened).
 //!
 //! Uses non-blocking `TcpStream` sockets and lightweight `std::thread` + `mpsc`
 //! connect workers — zero external crates, zero `unsafe`.
 
 pub mod tcb;
+#[cfg(test)]
+mod sim;
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -41,6 +43,9 @@ pub struct TcpHandleResult {
     pub outbound_packets: Vec<Vec<u8>>,
     pub flow_created: bool,
     pub rst_sent: u64,
+    pub retransmits: u64,
+    pub fast_retransmits: u64,
+    pub ooo_buffered: u64,
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +54,9 @@ pub struct TcpPollStats {
     pub flows_closed: u64,
     pub connect_failures: u64,
     pub rst_sent: u64,
+    pub retransmits: u64,
+    pub fast_retransmits: u64,
+    pub ooo_buffered: u64,
 }
 
 pub struct TcpNatTable {
@@ -69,7 +77,6 @@ impl TcpNatTable {
 
     pub fn with_max_flows(mtu: u16, max_flows: usize) -> Self {
         let (connect_tx, connect_rx) = mpsc::channel();
-        // Seed initial send sequence number from wall-clock nanos so restarts don't collide.
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32).rotate_left(13))
@@ -103,7 +110,7 @@ impl TcpNatTable {
     ) -> (Vec<Vec<u8>>, bool) {
         let mut out = Vec::new();
         let mut close_now = false;
-        let prev_wnd = flow.tcb.rcv_wnd();
+        let prev_wnd = flow.tcb.advertised_window(false);
 
         let Some(stream) = flow.stream.as_mut() else {
             return (out, false);
@@ -132,7 +139,7 @@ impl TcpNatTable {
             }
         }
 
-        if prev_wnd == 0 && flow.tcb.rcv_wnd() > 0 {
+        if prev_wnd == 0 && flow.tcb.advertised_window(false) > 0 {
             if let Some(ack) = flow.tcb.build_ack_packet(next_ip_id) {
                 out.push(ack);
             }
@@ -205,8 +212,16 @@ impl TcpNatTable {
 
         let mut close_now = false;
         if let Some(flow) = self.flows.get_mut(&key) {
+            let prev_rt = flow.tcb.retransmits_sent;
+            let prev_fr = flow.tcb.fast_retransmits_sent;
+            let prev_ooo = flow.tcb.ooo_buffered;
+
             let eff = flow.tcb.on_client_segment(tcp, now, next_ip_id);
+            result.retransmits += flow.tcb.retransmits_sent - prev_rt;
+            result.fast_retransmits += flow.tcb.fast_retransmits_sent - prev_fr;
+            result.ooo_buffered += flow.tcb.ooo_buffered - prev_ooo;
             result.outbound_packets.extend(eff.outbound_packets);
+
             if eff.upstream_shutdown_write {
                 if let Some(stream) = flow.stream.as_ref() {
                     let _ = stream.shutdown(Shutdown::Write);
@@ -242,7 +257,6 @@ impl TcpNatTable {
         while let Ok(conn) = self.connect_rx.try_recv() {
             self.pending_connects = self.pending_connects.saturating_sub(1);
             let Some(flow) = self.flows.get_mut(&conn.key) else {
-                // Flow was already reset/removed while connecting.
                 continue;
             };
             if flow.tcb.state != TcpState::Connecting {
@@ -264,12 +278,29 @@ impl TcpNatTable {
             }
         }
 
-        // 2. Drive active flows (flush client->upstream writes, read upstream->client bytes).
+        // 2. Drive active flows & timers (RTO retransmit, persist probes, I/O).
         let scratch = &mut self.read_scratch;
         let mut closed_keys: Vec<TcpFlowKey> = Vec::new();
 
         for (&key, flow) in self.flows.iter_mut() {
             if flow.tcb.state == TcpState::Closed {
+                closed_keys.push(key);
+                continue;
+            }
+
+            // Timer ticks (RTO backoff + zero-window persist probe)
+            let prev_rt = flow.tcb.retransmits_sent;
+            let tick_eff = flow.tcb.on_tick(now, next_ip_id);
+            stats.retransmits += flow.tcb.retransmits_sent - prev_rt;
+            for pkt in &tick_eff.outbound_packets {
+                if pkt.len() >= 34 && (pkt[33] & TCP_FLAG_RST) != 0 {
+                    stats.rst_sent += 1;
+                } else {
+                    stats.rx_packets += 1;
+                }
+            }
+            outbound.extend(tick_eff.outbound_packets);
+            if tick_eff.close_upstream {
                 closed_keys.push(key);
                 continue;
             }
@@ -287,7 +318,6 @@ impl TcpNatTable {
                     continue;
                 }
 
-                // Read bounded chunks from upstream when flow can accept more bytes.
                 for _ in 0..MAX_READ_CHUNKS_PER_TICK {
                     if !flow.tcb.can_accept_upstream_data() {
                         break;
@@ -325,13 +355,11 @@ impl TcpNatTable {
                     }
                 }
 
-                // Try flushing any pending bytes even if no new read happened (e.g. window open).
-                let flushed = flow.tcb.flush_to_client(next_ip_id);
+                let flushed = flow.tcb.flush_to_client(now, next_ip_id);
                 stats.rx_packets += flushed.len() as u64;
                 outbound.extend(flushed);
             }
 
-            // 3. Timeouts & TIME_WAIT expiration.
             let expired = match flow.tcb.state {
                 TcpState::Closed => true,
                 TcpState::TimeWait => flow
@@ -344,20 +372,27 @@ impl TcpNatTable {
                 | TcpState::FinWait1
                 | TcpState::FinWait2
                 | TcpState::Closing => {
-                    now.saturating_duration_since(flow.tcb.last_active) >= CLOSING_TIMEOUT
-                        .min(SYN_RECEIVED_TIMEOUT)
+                    now.saturating_duration_since(flow.tcb.last_active)
+                        >= CLOSING_TIMEOUT.min(SYN_RECEIVED_TIMEOUT)
                 }
                 TcpState::Established => {
                     now.saturating_duration_since(flow.tcb.last_active) >= ESTABLISHED_IDLE_TIMEOUT
                 }
-                TcpState::Connecting => false, // bounded by CONNECT_TIMEOUT thread
+                TcpState::Connecting => false,
             };
             if expired {
                 closed_keys.push(key);
             }
         }
 
-        closed_keys.sort_by_key(|k| (k.client_ip.octets(), k.client_port, k.dst_ip.octets(), k.dst_port));
+        closed_keys.sort_by_key(|k| {
+            (
+                k.client_ip.octets(),
+                k.client_port,
+                k.dst_ip.octets(),
+                k.dst_port,
+            )
+        });
         closed_keys.dedup();
         for key in closed_keys {
             if self.flows.remove(&key).is_some() {
@@ -437,14 +472,12 @@ mod tests {
             v
         };
 
-        // 1. SYN
         let syn_b = make_client_tcp(client_ip, client_port, dst_ip, port, 1000, 0, TCP_FLAG_SYN, Some(1460), b"");
         let syn_p = TcpPacket::parse(client_ip, dst_ip, &syn_b).unwrap();
         let res = table.handle_client_tcp(client_ip, dst_ip, &syn_p, Instant::now(), &mut next_id);
         assert!(res.flow_created);
         assert_eq!(table.active_flows(), 1);
 
-        // Wait for SYN-ACK from async connect thread
         let deadline = Instant::now() + Duration::from_secs(2);
         let synack_raw = loop {
             let (pkts, _) = table.poll(Instant::now(), &mut next_id);
@@ -463,12 +496,10 @@ mod tests {
         let mut client_seq = 1001u32;
         let mut client_ack = synack_hdr.seq_num.wrapping_add(1);
 
-        // 2. Final ACK to enter Established
         let ack_b = make_client_tcp(client_ip, client_port, dst_ip, port, client_seq, client_ack, TCP_FLAG_ACK, None, b"");
         let ack_p = TcpPacket::parse(client_ip, dst_ip, &ack_b).unwrap();
         let _ = table.handle_client_tcp(client_ip, dst_ip, &ack_p, Instant::now(), &mut next_id);
 
-        // 3. Send > 4096 bytes (multiple 1340-byte MSS segments on return)
         let payload: Vec<u8> = (0..5000usize).map(|i| (i % 251) as u8).collect();
         for chunk in payload.chunks(1340) {
             let seg_b = make_client_tcp(
@@ -487,7 +518,6 @@ mod tests {
             let _ = table.handle_client_tcp(client_ip, dst_ip, &seg_p, Instant::now(), &mut next_id);
         }
 
-        // 4. Send client FIN after payload
         let fin_b = make_client_tcp(
             client_ip,
             client_port,
@@ -503,7 +533,6 @@ mod tests {
         client_seq = client_seq.wrapping_add(1);
         let _ = table.handle_client_tcp(client_ip, dst_ip, &fin_p, Instant::now(), &mut next_id);
 
-        // 5. Poll until all 5000 echoed bytes + server FIN arrive
         let mut echoed = Vec::new();
         let mut got_server_fin = false;
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -532,7 +561,6 @@ mod tests {
         assert!(got_server_fin, "expected server FIN");
         assert_eq!(echoed, payload);
 
-        // 6. Final ACK closes LastAck -> Closed and removes flow
         let final_ack_b = make_client_tcp(client_ip, client_port, dst_ip, port, client_seq, client_ack, TCP_FLAG_ACK, None, b"");
         let final_ack_p = TcpPacket::parse(client_ip, dst_ip, &final_ack_b).unwrap();
         let _ = table.handle_client_tcp(client_ip, dst_ip, &final_ack_p, Instant::now(), &mut next_id);
@@ -543,7 +571,6 @@ mod tests {
 
     #[test]
     fn tcp_nat_connection_refused_emits_rst() {
-        // Bind and immediately drop a listener to obtain an unbound local port.
         let closed_port = {
             let l = TcpListener::bind("127.0.0.1:0").unwrap();
             l.local_addr().unwrap().port()

@@ -63,6 +63,9 @@ pub struct NatStats {
     pub tcp_flows_closed: AtomicU64,
     pub tcp_connect_failures: AtomicU64,
     pub tcp_rst_sent: AtomicU64,
+    pub tcp_retransmits: AtomicU64,
+    pub tcp_fast_retransmits: AtomicU64,
+    pub tcp_ooo_buffered: AtomicU64,
     pub active_tcp_flows: AtomicUsize,
 }
 
@@ -88,6 +91,9 @@ pub struct NatStatsSnapshot {
     pub tcp_flows_closed: u64,
     pub tcp_connect_failures: u64,
     pub tcp_rst_sent: u64,
+    pub tcp_retransmits: u64,
+    pub tcp_fast_retransmits: u64,
+    pub tcp_ooo_buffered: u64,
     pub active_tcp_flows: usize,
 }
 
@@ -114,6 +120,9 @@ impl NatStats {
             tcp_flows_closed: self.tcp_flows_closed.load(Ordering::Relaxed),
             tcp_connect_failures: self.tcp_connect_failures.load(Ordering::Relaxed),
             tcp_rst_sent: self.tcp_rst_sent.load(Ordering::Relaxed),
+            tcp_retransmits: self.tcp_retransmits.load(Ordering::Relaxed),
+            tcp_fast_retransmits: self.tcp_fast_retransmits.load(Ordering::Relaxed),
+            tcp_ooo_buffered: self.tcp_ooo_buffered.load(Ordering::Relaxed),
             active_tcp_flows: self.active_tcp_flows.load(Ordering::Relaxed),
         }
     }
@@ -264,6 +273,21 @@ impl NatEngine {
                                 .tcp_rst_sent
                                 .fetch_add(res.rst_sent, Ordering::Relaxed);
                         }
+                        if res.retransmits > 0 {
+                            self.stats
+                                .tcp_retransmits
+                                .fetch_add(res.retransmits, Ordering::Relaxed);
+                        }
+                        if res.fast_retransmits > 0 {
+                            self.stats
+                                .tcp_fast_retransmits
+                                .fetch_add(res.fast_retransmits, Ordering::Relaxed);
+                        }
+                        if res.ooo_buffered > 0 {
+                            self.stats
+                                .tcp_ooo_buffered
+                                .fetch_add(res.ooo_buffered, Ordering::Relaxed);
+                        }
                         if !res.outbound_packets.is_empty() {
                             let n = res.outbound_packets.len() as u64;
                             self.stats.tcp_rx_packets.fetch_add(n, Ordering::Relaxed);
@@ -338,6 +362,21 @@ impl NatEngine {
             self.stats
                 .tcp_rst_sent
                 .fetch_add(tcp_stats.rst_sent, Ordering::Relaxed);
+        }
+        if tcp_stats.retransmits > 0 {
+            self.stats
+                .tcp_retransmits
+                .fetch_add(tcp_stats.retransmits, Ordering::Relaxed);
+        }
+        if tcp_stats.fast_retransmits > 0 {
+            self.stats
+                .tcp_fast_retransmits
+                .fetch_add(tcp_stats.fast_retransmits, Ordering::Relaxed);
+        }
+        if tcp_stats.ooo_buffered > 0 {
+            self.stats
+                .tcp_ooo_buffered
+                .fetch_add(tcp_stats.ooo_buffered, Ordering::Relaxed);
         }
 
         replies.extend(tcp_replies);

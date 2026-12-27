@@ -85,7 +85,7 @@ where
         if routing::shutdown_requested() {
             let snap = engine.stats().snapshot();
             log(format!(
-                "Userspace NAT stopping (rx={} tx={} icmp={} udp_tx={} udp_rx={} udp_flows={} tcp_tx={} tcp_rx={} tcp_flows={} tcp_created={} tcp_closed={} tcp_fail={} tcp_rst={} dropped_policy={} dropped_malformed={})",
+                "Userspace NAT stopping (rx={} tx={} icmp={} udp_tx={} udp_rx={} udp_flows={} tcp_tx={} tcp_rx={} tcp_flows={} tcp_created={} tcp_closed={} tcp_fail={} tcp_rst={} tcp_rto={} tcp_fr={} tcp_ooo={} dropped_policy={} dropped_malformed={})",
                 snap.rx_packets,
                 snap.tx_packets,
                 snap.icmp_replies,
@@ -99,6 +99,9 @@ where
                 snap.tcp_flows_closed,
                 snap.tcp_connect_failures,
                 snap.tcp_rst_sent,
+                snap.tcp_retransmits,
+                snap.tcp_fast_retransmits,
+                snap.tcp_ooo_buffered,
                 snap.dropped_policy,
                 snap.dropped_malformed
             ));
