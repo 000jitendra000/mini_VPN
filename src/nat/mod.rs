@@ -1,11 +1,13 @@
-//! Hand-rolled userspace NAT stack (Phase 2: wire codecs, policy, gateway ICMP,
-//! UDP NAT table, sans-I/O `NatEngine`, and encrypted-tunnel host driver).
+//! Hand-rolled userspace NAT stack (Phase 3: wire codecs, policy, gateway ICMP,
+//! UDP NAT table, TCP proxy table, sans-I/O `NatEngine`, and encrypted-tunnel
+//! host driver).
 //!
 //! Completely OS-agnostic with zero external dependencies and zero `unsafe`.
 
 pub mod driver;
 pub mod icmp;
 pub mod policy;
+pub mod tcp;
 pub mod udp;
 pub mod wire;
 
@@ -14,8 +16,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use policy::{NatPolicy, PacketAction};
+use tcp::TcpNatTable;
 use udp::{UdpForwardOutcome, UdpNatTable};
-use wire::{Ipv4Packet, UdpPacket, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
+use wire::{Ipv4Packet, TcpPacket, UdpPacket, PROTO_ICMP, PROTO_TCP, PROTO_UDP};
 
 const EVICT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -54,6 +57,13 @@ pub struct NatStats {
     pub udp_dropped_oversized: AtomicU64,
     pub udp_errors: AtomicU64,
     pub active_udp_flows: AtomicUsize,
+    pub tcp_tx_packets: AtomicU64,
+    pub tcp_rx_packets: AtomicU64,
+    pub tcp_flows_created: AtomicU64,
+    pub tcp_flows_closed: AtomicU64,
+    pub tcp_connect_failures: AtomicU64,
+    pub tcp_rst_sent: AtomicU64,
+    pub active_tcp_flows: AtomicUsize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,6 +82,13 @@ pub struct NatStatsSnapshot {
     pub udp_dropped_oversized: u64,
     pub udp_errors: u64,
     pub active_udp_flows: usize,
+    pub tcp_tx_packets: u64,
+    pub tcp_rx_packets: u64,
+    pub tcp_flows_created: u64,
+    pub tcp_flows_closed: u64,
+    pub tcp_connect_failures: u64,
+    pub tcp_rst_sent: u64,
+    pub active_tcp_flows: usize,
 }
 
 impl NatStats {
@@ -91,6 +108,13 @@ impl NatStats {
             udp_dropped_oversized: self.udp_dropped_oversized.load(Ordering::Relaxed),
             udp_errors: self.udp_errors.load(Ordering::Relaxed),
             active_udp_flows: self.active_udp_flows.load(Ordering::Relaxed),
+            tcp_tx_packets: self.tcp_tx_packets.load(Ordering::Relaxed),
+            tcp_rx_packets: self.tcp_rx_packets.load(Ordering::Relaxed),
+            tcp_flows_created: self.tcp_flows_created.load(Ordering::Relaxed),
+            tcp_flows_closed: self.tcp_flows_closed.load(Ordering::Relaxed),
+            tcp_connect_failures: self.tcp_connect_failures.load(Ordering::Relaxed),
+            tcp_rst_sent: self.tcp_rst_sent.load(Ordering::Relaxed),
+            active_tcp_flows: self.active_tcp_flows.load(Ordering::Relaxed),
         }
     }
 }
@@ -99,6 +123,7 @@ pub struct NatEngine {
     config: NatConfig,
     policy: NatPolicy,
     udp: UdpNatTable,
+    tcp: TcpNatTable,
     stats: NatStats,
     next_ip_id: u16,
     last_evict: Instant,
@@ -112,10 +137,12 @@ impl NatEngine {
             allow_private_lan: config.allow_private_lan,
         };
         let udp = UdpNatTable::new(config.mtu);
+        let tcp = TcpNatTable::new(config.mtu);
         Self {
             config,
             policy,
             udp,
+            tcp,
             stats: NatStats::default(),
             next_ip_id: 1,
             last_evict: Instant::now(),
@@ -131,7 +158,7 @@ impl NatEngine {
     }
 
     pub fn has_active_flows(&self) -> bool {
-        self.udp.active_flows() > 0
+        self.udp.active_flows() > 0 || self.tcp.active_flows() > 0
     }
 
     fn take_ip_id(&mut self) -> u16 {
@@ -169,6 +196,7 @@ impl NatEngine {
                 Vec::new()
             }
             PacketAction::ForwardPublic => {
+                let now = Instant::now();
                 match ip.protocol {
                     PROTO_UDP => {
                         let udp_pkt = match UdpPacket::parse(ip.src, ip.dst, ip.payload) {
@@ -178,10 +206,7 @@ impl NatEngine {
                                 return Vec::new();
                             }
                         };
-                        match self
-                            .udp
-                            .handle_client_udp(ip.src, ip.dst, &udp_pkt, Instant::now())
-                        {
+                        match self.udp.handle_client_udp(ip.src, ip.dst, &udp_pkt, now) {
                             UdpForwardOutcome::Sent {
                                 created_flow,
                                 evicted_flows,
@@ -206,46 +231,116 @@ impl NatEngine {
                         self.stats
                             .active_udp_flows
                             .store(self.udp.active_flows(), Ordering::Relaxed);
+                        Vec::new()
                     }
                     PROTO_TCP => {
-                        self.stats.unhandled_tcp.fetch_add(1, Ordering::Relaxed);
+                        let tcp_pkt = match TcpPacket::parse(ip.src, ip.dst, ip.payload) {
+                            Ok(t) => t,
+                            Err(_) => {
+                                self.stats.dropped_malformed.fetch_add(1, Ordering::Relaxed);
+                                return Vec::new();
+                            }
+                        };
+                        let mut next_id = self.next_ip_id;
+                        let res = self.tcp.handle_client_tcp(
+                            ip.src,
+                            ip.dst,
+                            &tcp_pkt,
+                            now,
+                            &mut || {
+                                let id = next_id;
+                                next_id = next_id.wrapping_add(1);
+                                id
+                            },
+                        );
+                        self.next_ip_id = next_id;
+
+                        self.stats.tcp_tx_packets.fetch_add(1, Ordering::Relaxed);
+                        if res.flow_created {
+                            self.stats.tcp_flows_created.fetch_add(1, Ordering::Relaxed);
+                        }
+                        if res.rst_sent > 0 {
+                            self.stats
+                                .tcp_rst_sent
+                                .fetch_add(res.rst_sent, Ordering::Relaxed);
+                        }
+                        if !res.outbound_packets.is_empty() {
+                            let n = res.outbound_packets.len() as u64;
+                            self.stats.tcp_rx_packets.fetch_add(n, Ordering::Relaxed);
+                            self.stats.tx_packets.fetch_add(n, Ordering::Relaxed);
+                        }
+                        self.stats
+                            .active_tcp_flows
+                            .store(self.tcp.active_flows(), Ordering::Relaxed);
+                        res.outbound_packets
                     }
-                    _ => {}
+                    _ => Vec::new(),
                 }
-                Vec::new()
             }
         }
     }
 
-    /// Poll active outbound sockets for inbound replies and periodically evict
-    /// idle flows.
+    /// Poll active outbound UDP and TCP sockets for inbound replies and
+    /// periodically evict idle UDP flows.
     pub fn poll(&mut self, now: Instant) -> Vec<Vec<u8>> {
         let mut next_id = self.next_ip_id;
-        let (replies, poll_stats) = self.udp.poll_replies(now, &mut || {
+        let (mut replies, udp_stats) = self.udp.poll_replies(now, &mut || {
+            let id = next_id;
+            next_id = next_id.wrapping_add(1);
+            id
+        });
+        let (tcp_replies, tcp_stats) = self.tcp.poll(now, &mut || {
             let id = next_id;
             next_id = next_id.wrapping_add(1);
             id
         });
         self.next_ip_id = next_id;
 
-        if poll_stats.rx_packets > 0 {
+        if udp_stats.rx_packets > 0 {
             self.stats
                 .udp_rx_packets
-                .fetch_add(poll_stats.rx_packets, Ordering::Relaxed);
+                .fetch_add(udp_stats.rx_packets, Ordering::Relaxed);
             self.stats
                 .tx_packets
-                .fetch_add(poll_stats.rx_packets, Ordering::Relaxed);
+                .fetch_add(udp_stats.rx_packets, Ordering::Relaxed);
         }
-        if poll_stats.dropped_oversized > 0 {
+        if udp_stats.dropped_oversized > 0 {
             self.stats
                 .udp_dropped_oversized
-                .fetch_add(poll_stats.dropped_oversized, Ordering::Relaxed);
+                .fetch_add(udp_stats.dropped_oversized, Ordering::Relaxed);
         }
-        if poll_stats.socket_errors > 0 {
+        if udp_stats.socket_errors > 0 {
             self.stats
                 .udp_errors
-                .fetch_add(poll_stats.socket_errors, Ordering::Relaxed);
+                .fetch_add(udp_stats.socket_errors, Ordering::Relaxed);
         }
+
+        if tcp_stats.rx_packets > 0 || tcp_stats.rst_sent > 0 {
+            let total_tcp_out = tcp_replies.len() as u64;
+            self.stats
+                .tcp_rx_packets
+                .fetch_add(total_tcp_out, Ordering::Relaxed);
+            self.stats
+                .tx_packets
+                .fetch_add(total_tcp_out, Ordering::Relaxed);
+        }
+        if tcp_stats.flows_closed > 0 {
+            self.stats
+                .tcp_flows_closed
+                .fetch_add(tcp_stats.flows_closed, Ordering::Relaxed);
+        }
+        if tcp_stats.connect_failures > 0 {
+            self.stats
+                .tcp_connect_failures
+                .fetch_add(tcp_stats.connect_failures, Ordering::Relaxed);
+        }
+        if tcp_stats.rst_sent > 0 {
+            self.stats
+                .tcp_rst_sent
+                .fetch_add(tcp_stats.rst_sent, Ordering::Relaxed);
+        }
+
+        replies.extend(tcp_replies);
 
         if now.saturating_duration_since(self.last_evict) >= EVICT_INTERVAL {
             let evicted = self.udp.evict_expired(now);
@@ -260,6 +355,9 @@ impl NatEngine {
         self.stats
             .active_udp_flows
             .store(self.udp.active_flows(), Ordering::Relaxed);
+        self.stats
+            .active_tcp_flows
+            .store(self.tcp.active_flows(), Ordering::Relaxed);
 
         replies
     }
@@ -321,40 +419,18 @@ mod tests {
         .unwrap();
         assert!(engine.handle_client_packet(&blocked_ip).is_empty());
 
-        // 4. Unhandled public TCP
-        let pub_dst = Ipv4Addr::new(1, 1, 1, 1);
-        let pub_tcp = build_tcp_segment(
-            cfg.client_ip,
-            pub_dst,
-            &TcpHeader {
-                src_port: 50002,
-                dst_port: 443,
-                seq_num: 1,
-                ack_num: 0,
-                flags: TCP_FLAG_SYN,
-                window_size: 64240,
-                urgent_ptr: 0,
-            },
-            &TcpOptions::default(),
-            b"",
-        )
-        .unwrap();
-        let pub_tcp_ip =
-            Ipv4Header::write_packet(cfg.client_ip, pub_dst, PROTO_TCP, 4, 64, &pub_tcp).unwrap();
-        assert!(engine.handle_client_packet(&pub_tcp_ip).is_empty());
-
         let snap = engine.stats().snapshot();
-        assert_eq!(snap.rx_packets, 3);
+        assert_eq!(snap.rx_packets, 2);
         assert_eq!(snap.tx_packets, 1);
         assert_eq!(snap.icmp_replies, 1);
         assert_eq!(snap.dropped_malformed, 1);
         assert_eq!(snap.dropped_policy, 1);
         assert_eq!(snap.unhandled_udp, 0);
-        assert_eq!(snap.unhandled_tcp, 1);
+        assert_eq!(snap.unhandled_tcp, 0);
     }
 
     #[test]
-    fn nat_engine_blocks_loopback_and_rfc1918_udp_by_policy() {
+    fn nat_engine_blocks_loopback_and_rfc1918_udp_and_tcp_by_policy() {
         let cfg = NatConfig::default();
         let mut engine = NatEngine::new(cfg.clone());
 
@@ -367,9 +443,35 @@ mod tests {
             assert!(engine.handle_client_packet(&ip).is_empty());
         }
 
+        for (id, dst, port) in [
+            (3u16, Ipv4Addr::new(127, 0, 0, 1), 80u16),
+            (4u16, Ipv4Addr::new(192, 168, 1, 1), 443u16),
+        ] {
+            let syn = build_tcp_segment(
+                cfg.client_ip,
+                dst,
+                &TcpHeader {
+                    src_port: 52000 + id,
+                    dst_port: port,
+                    seq_num: 100,
+                    ack_num: 0,
+                    flags: TCP_FLAG_SYN,
+                    window_size: 64240,
+                    urgent_ptr: 0,
+                },
+                &TcpOptions::default(),
+                b"",
+            )
+            .unwrap();
+            let ip = Ipv4Header::write_packet(cfg.client_ip, dst, PROTO_TCP, id, 64, &syn).unwrap();
+            assert!(engine.handle_client_packet(&ip).is_empty());
+        }
+
         let snap = engine.stats().snapshot();
-        assert_eq!(snap.dropped_policy, 2);
+        assert_eq!(snap.dropped_policy, 4);
         assert_eq!(snap.active_udp_flows, 0);
         assert_eq!(snap.udp_flows_created, 0);
+        assert_eq!(snap.active_tcp_flows, 0);
+        assert_eq!(snap.tcp_flows_created, 0);
     }
 }
