@@ -6,6 +6,7 @@ pub mod dns;
 pub mod firewall;
 pub mod invite;
 pub mod mss;
+pub mod nat;
 pub mod p2p;
 pub mod protocol;
 pub mod rendezvous;

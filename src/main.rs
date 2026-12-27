@@ -65,6 +65,7 @@ pub struct HostArgs {
     pub force_relay: bool,
     pub p2p: bool,
     pub stun_server: Option<String>,
+    pub userspace_nat: bool,
 }
 
 pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
@@ -76,6 +77,7 @@ pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
     let mut force_relay: bool = false;
     let mut p2p: bool = false;
     let mut stun_server: Option<String> = None;
+    let mut userspace_nat: bool = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -123,6 +125,9 @@ pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
                 }
                 stun_server = Some(args[i].clone());
             }
+            "--userspace-nat" => {
+                userspace_nat = true;
+            }
             other => {
                 return Err(format!("Unknown option '{other}' for host"));
             }
@@ -149,6 +154,7 @@ pub fn parse_host_args(args: &[String]) -> Result<HostArgs, String> {
         force_relay,
         p2p,
         stun_server,
+        userspace_nat,
     })
 }
 
@@ -175,18 +181,41 @@ fn collect_p2p_candidates(
     candidates
 }
 
+fn nat_config_from_tunnel(tunnel_config: protocol::TunnelConfig) -> tinyvpn::nat::NatConfig {
+    tinyvpn::nat::NatConfig {
+        gateway_ip: Ipv4Addr::from(tunnel_config.server_ip),
+        client_ip: Ipv4Addr::from(tunnel_config.client_ip),
+        mtu: tunnel_config.mtu,
+        allow_private_lan: false,
+    }
+}
+
 fn finish_tunnel_host(
     tunnel_socket: rendezvous::TunnelSocket,
     psk: [u8; crypto::KEY_SIZE],
     tunnel_config: protocol::TunnelConfig,
     address_plan: &tun::TunnelAddressPlan,
     nat_enabled: bool,
+    userspace_nat: bool,
 ) -> std::io::Result<()> {
     let auth_server = server::wait_for_client_and_authenticate_tunnel(
         tunnel_socket,
         psk,
         tunnel_config,
     )?;
+
+    if userspace_nat {
+        println!("Host backend: Userspace NAT (Phase 1 — zero TUN/Admin required; gateway ICMP active)");
+        let nat_config = nat_config_from_tunnel(tunnel_config);
+        tinyvpn::nat::driver::run_userspace_host_session(
+            &auth_server.tunnel,
+            &auth_server.ciphers.client_to_server,
+            &auth_server.ciphers.server_to_client,
+            nat_config,
+            |msg| println!("[nat] {msg}"),
+        )?;
+        return Ok(());
+    }
 
     let tun_device = tun::create_device(
         tun::SERVER_TUN_NAME,
@@ -252,7 +281,7 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
         Ok(a) => a,
         Err(e) => {
             eprintln!("Error: {e}");
-            eprintln!("Usage: {program} host [--p2p [--stun <HOST[:PORT]>]] [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]");
+            eprintln!("Usage: {program} host [--p2p [--stun <HOST[:PORT]>]] [--port <PORT>] [--no-nat] [--userspace-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]");
             process::exit(1);
         }
     };
@@ -441,6 +470,7 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
             tunnel_config,
             &address_plan,
             host_args.nat_enabled,
+            host_args.userspace_nat,
         );
     }
 
@@ -495,6 +525,7 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
             tunnel_config,
             &address_plan,
             host_args.nat_enabled,
+            host_args.userspace_nat,
         );
     }
 
@@ -532,6 +563,20 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
 
     let bind_addr = format!("0.0.0.0:{}", host_args.port);
     let auth_server = server::wait_for_client_and_authenticate(&bind_addr, psk, tunnel_config)?;
+
+    if host_args.userspace_nat {
+        println!("Host backend: Userspace NAT (Phase 1 — zero TUN/Admin required; gateway ICMP active)");
+        let (tunnel, c2s, s2c, negotiated_cfg) = auth_server.into_userspace_parts()?;
+        let nat_config = nat_config_from_tunnel(negotiated_cfg);
+        tinyvpn::nat::driver::run_userspace_host_session(
+            &tunnel,
+            &c2s,
+            &s2c,
+            nat_config,
+            |msg| println!("[nat] {msg}"),
+        )?;
+        return Ok(());
+    }
 
     let tun_device = tun::create_device(
         tun::SERVER_TUN_NAME,
@@ -1152,7 +1197,7 @@ fn optional_config_path(args: &[String], default: &str) -> String {
 
 fn print_usage(program: &str) {
     eprintln!("Usage:");
-    eprintln!("  {program} host [--p2p [--stun <HOST[:PORT]>]] [--port <PORT>] [--no-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]  (Zero-config VPN server)");
+    eprintln!("  {program} host [--p2p [--stun <HOST[:PORT]>]] [--port <PORT>] [--no-nat] [--userspace-nat] [--ip <ADVERTISED_IP>] [--relay <HOST[:PORT]>] [--force-relay]  (Zero-config VPN server)");
     eprintln!("  {program} join <INVITE_TOKEN> [--force-relay] [--stun <HOST[:PORT]>] [--mode full|split] [--no-dns]  (Zero-config VPN client: tvpn1: or tvpn2o:)");
     eprintln!("  {program} relay [--port <PORT>] [--bind <IP>]                     (Zero-knowledge blind relay & rendezvous server)");
     eprintln!("  {program} udp-server <address> [config-path]                      (Handshake-authenticated, encrypted TUN <-> UDP server)");
@@ -1338,10 +1383,15 @@ mod tests {
         let host_args = parse_host_args(&args).unwrap();
         assert!(host_args.p2p);
         assert!(!host_args.port_explicit);
+        assert!(!host_args.userspace_nat);
         assert_eq!(
             host_args.stun_server,
             Some("stun.cloudflare.com:3478".to_string())
         );
+
+        let us_args = parse_host_args(&["--p2p".to_string(), "--userspace-nat".to_string()]).unwrap();
+        assert!(us_args.p2p);
+        assert!(us_args.userspace_nat);
 
         // --p2p conflicts with --relay and --force-relay
         assert!(parse_host_args(&[

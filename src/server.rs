@@ -337,6 +337,36 @@ pub fn wait_for_client_and_authenticate(
 }
 
 impl AuthenticatedServer {
+    /// Extract the authenticated direct `TunnelSocket`, directional session
+    /// ciphers (`client_to_server`, `server_to_client`), and negotiated
+    /// `TunnelConfig` for zero-TUN backends such as userspace NAT.
+    pub fn into_userspace_parts(
+        mut self,
+    ) -> io::Result<(
+        crate::rendezvous::TunnelSocket,
+        Arc<Cipher>,
+        Arc<Cipher>,
+        protocol::TunnelConfig,
+    )> {
+        let (peer, server_to_client) = self
+            .established_peer_and_rx_cipher
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "missing server cipher"))?;
+        let client_to_server = match self.session {
+            ServerSession::Established {
+                client_to_server, ..
+            } => client_to_server,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "server session is not established",
+                ));
+            }
+        };
+        let tunnel = crate::rendezvous::TunnelSocket::new_direct(self.socket, peer);
+        Ok((tunnel, client_to_server, server_to_client, self.tunnel_config))
+    }
+
     pub fn start_relay(mut self, tun_device: tun::PacketDevice) -> io::Result<()> {
         let established_val = self.established_peer_and_rx_cipher.take().unwrap();
         let established = Arc::new(Mutex::new(Some(established_val)));
