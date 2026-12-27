@@ -205,7 +205,7 @@ fn finish_tunnel_host(
     )?;
 
     if userspace_nat {
-        println!("Host backend: Userspace NAT (Phase 1 — zero TUN/Admin required; gateway ICMP active)");
+        println!("Host backend: Userspace NAT (Phase 2 — zero TUN/Admin required; gateway ICMP + UDP NAT active)");
         let nat_config = nat_config_from_tunnel(tunnel_config);
         tinyvpn::nat::driver::run_userspace_host_session(
             &auth_server.tunnel,
@@ -565,7 +565,7 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
     let auth_server = server::wait_for_client_and_authenticate(&bind_addr, psk, tunnel_config)?;
 
     if host_args.userspace_nat {
-        println!("Host backend: Userspace NAT (Phase 1 — zero TUN/Admin required; gateway ICMP active)");
+        println!("Host backend: Userspace NAT (Phase 2 — zero TUN/Admin required; gateway ICMP + UDP NAT active)");
         let (tunnel, c2s, s2c, negotiated_cfg) = auth_server.into_userspace_parts()?;
         let nat_config = nat_config_from_tunnel(negotiated_cfg);
         tinyvpn::nat::driver::run_userspace_host_session(
