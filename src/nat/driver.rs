@@ -4,6 +4,8 @@
 //! without opening any TUN/Wintun adapter or modifying OS routing/NAT tables.
 
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::crypto::{self, Cipher, Direction};
@@ -21,6 +23,7 @@ const PAYLOAD_OFFSET: usize = FRAME_OFFSET + protocol::HEADER_SIZE;
 
 const ACTIVE_READ_TIMEOUT_MS: u64 = 2;
 const IDLE_READ_TIMEOUT_MS: u64 = 25;
+const STATS_EMIT_INTERVAL: Duration = Duration::from_millis(750);
 
 fn send_reply_packet(
     tunnel: &TunnelSocket,
@@ -51,17 +54,18 @@ fn send_reply_packet(
     Ok(())
 }
 
-/// Run a Phase 2 userspace NAT host loop over an already-authenticated tunnel.
+/// Run the userspace NAT host loop over an already-authenticated tunnel.
 ///
-/// Decrypts incoming client VPN data frames, feeds raw IPv4 payloads into
-/// `NatEngine`, polls outbound UDP sockets with low latency (`2 ms` active /
-/// `25 ms` idle), encrypts all reply packets with `server_to_client`, and
-/// transmits them back over `tunnel`.
+/// Exits within `<= 25 ms` when either `cancel` is set to `true` or
+/// `routing::shutdown_requested()` becomes `true`. Emits periodic
+/// `NatStatsSnapshot` updates to `stats_callback` when provided.
 pub fn run_userspace_host_session<F>(
     tunnel: &TunnelSocket,
     client_to_server: &Cipher,
     server_to_client: &Cipher,
     config: NatConfig,
+    cancel: Option<Arc<AtomicBool>>,
+    mut stats_callback: Option<Box<dyn FnMut(NatStatsSnapshot) + Send>>,
     mut log: F,
 ) -> io::Result<NatStatsSnapshot>
 where
@@ -73,6 +77,7 @@ where
     let mut engine = NatEngine::new(config);
     let mut rx_buf = [0u8; RELAY_HEADER_SIZE + UDP_RECV_BUFFER_SIZE];
     let mut tx_buf = [0u8; RELAY_HEADER_SIZE + UDP_RECV_BUFFER_SIZE];
+    let mut last_stats_emit = Instant::now();
 
     log(format!(
         "Userspace NAT active: gateway={} client={} mtu={}",
@@ -82,11 +87,18 @@ where
     ));
 
     loop {
-        if routing::shutdown_requested() {
+        let should_stop = routing::shutdown_requested()
+            || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+        if should_stop {
             let snap = engine.stats().snapshot();
+            if let Some(cb) = stats_callback.as_mut() {
+                cb(snap);
+            }
             log(format!(
-                "Userspace NAT stopping (rx={} tx={} icmp={} udp_tx={} udp_rx={} udp_flows={} tcp_tx={} tcp_rx={} tcp_flows={} tcp_created={} tcp_closed={} tcp_fail={} tcp_rst={} tcp_rto={} tcp_fr={} tcp_ooo={} dropped_policy={} dropped_malformed={})",
+                "Userspace NAT stopping (rx={}B/{}pkts tx={}B/{}pkts icmp={} udp_tx={} udp_rx={} udp_flows={} tcp_tx={} tcp_rx={} tcp_flows={} tcp_created={} tcp_closed={} tcp_fail={} tcp_rst={} tcp_rto={} tcp_fr={} tcp_ooo={} dropped_policy={} dropped_malformed={})",
+                snap.rx_bytes,
                 snap.rx_packets,
+                snap.tx_bytes,
                 snap.tx_packets,
                 snap.icmp_replies,
                 snap.udp_tx_packets,
@@ -118,7 +130,6 @@ where
             current_timeout_ms = desired_timeout_ms;
         }
 
-        // 1. Receive and handle one client VPN packet (if available).
         match tunnel.recv_vpn_packet_in_place(&mut rx_buf) {
             Ok((pkt, _src)) => {
                 if pkt.len() > 1 && pkt[0] == protocol::MSG_TYPE_ENCRYPTED_DATA {
@@ -142,10 +153,16 @@ where
             Err(e) => return Err(e),
         }
 
-        // 2. Poll outbound NAT sockets and return any inbound replies immediately.
         let polled_replies = engine.poll(Instant::now());
         for reply in polled_replies {
             send_reply_packet(tunnel, server_to_client, &mut tx_buf, &reply)?;
+        }
+
+        if let Some(cb) = stats_callback.as_mut() {
+            if last_stats_emit.elapsed() >= STATS_EMIT_INTERVAL {
+                cb(engine.stats().snapshot());
+                last_stats_emit = Instant::now();
+            }
         }
     }
 }

@@ -1,13 +1,32 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
 use tinyvpn::firewall;
+use tinyvpn::nat::NatStatsSnapshot;
 use tinyvpn::routing;
-use tinyvpn::session_api::{self, SessionEvent, SessionState};
+use tinyvpn::session_api::{self, HostNatMode, SessionEvent, SessionState};
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.2} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
 
 const EMBEDDED_ICO: &[u8] = include_bytes!("../../assets/tiny-vpn.ico");
 
@@ -169,6 +188,7 @@ struct TinyVpnApp {
     worker_handle: Option<JoinHandle<()>>,
     event_rx: Option<Receiver<SessionEvent>>,
     answer_tx: Option<Sender<String>>,
+    session_cancel: Option<Arc<AtomicBool>>,
     cleanup_rx: Option<Receiver<Result<(), String>>>,
     firewall_cleaned_at: Option<Instant>,
     closing_since: Option<Instant>,
@@ -176,7 +196,7 @@ struct TinyVpnApp {
     // Host tab state
     host_offer: String,
     answer_input: String,
-    host_enable_nat: bool,
+    host_nat_mode: HostNatMode,
     host_lan_ip: String,
     host_stun: Option<String>,
     host_nat_type: String,
@@ -193,6 +213,7 @@ struct TinyVpnApp {
 
     // Connection & logs
     connected_info: Option<ConnectedInfo>,
+    nat_stats: Option<NatStatsSnapshot>,
     last_error: Option<String>,
     logs: Vec<String>,
     log_expanded: bool,
@@ -208,13 +229,14 @@ impl TinyVpnApp {
             worker_handle: None,
             event_rx: None,
             answer_tx: None,
+            session_cancel: None,
             cleanup_rx: None,
             firewall_cleaned_at: None,
             closing_since: None,
 
             host_offer: String::new(),
             answer_input: String::new(),
-            host_enable_nat: true,
+            host_nat_mode: HostNatMode::UserspaceNat,
             host_lan_ip: String::new(),
             host_stun: None,
             host_nat_type: String::new(),
@@ -229,6 +251,7 @@ impl TinyVpnApp {
             copied_answer_at: None,
 
             connected_info: None,
+            nat_stats: None,
             last_error: None,
             logs: vec!["TinyVPN ready. Choose Host or Join to start.".to_string()],
             log_expanded: false,
@@ -310,6 +333,7 @@ impl TinyVpnApp {
         self.copied_answer_at = None;
 
         self.connected_info = None;
+        self.nat_stats = None;
     }
 
     fn start_hosting(&mut self) {
@@ -317,11 +341,14 @@ impl TinyVpnApp {
         self.last_error = None;
         let (event_tx, event_rx) = mpsc::channel();
         let (answer_tx, answer_rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
         self.event_rx = Some(event_rx);
         self.answer_tx = Some(answer_tx);
+        self.session_cancel = Some(Arc::clone(&cancel));
         self.state = SessionState::Discovering;
         self.worker_handle = Some(session_api::spawn_p2p_host(
-            self.host_enable_nat,
+            self.host_nat_mode,
+            cancel,
             event_tx,
             answer_rx,
         ));
@@ -355,6 +382,9 @@ impl TinyVpnApp {
             self.state = SessionState::Stopping;
         }
         self.push_log("Stopping session and restoring firewall/routing/DNS...");
+        if let Some(cancel) = &self.session_cancel {
+            cancel.store(true, Ordering::Relaxed);
+        }
         routing::request_shutdown();
         self.answer_tx.take();
     }
@@ -444,9 +474,13 @@ impl TinyVpnApp {
                         started_at: Instant::now(),
                     });
                 }
+                SessionEvent::NatStats(snap) => {
+                    self.nat_stats = Some(snap);
+                }
                 SessionEvent::Stopped(err_opt) => {
                     self.state = SessionState::Idle;
                     self.answer_tx = None;
+                    self.session_cancel = None;
                     if let Some(handle) = self.worker_handle.take() {
                         let _ = handle.join();
                     }
@@ -1107,6 +1141,39 @@ impl TinyVpnApp {
                     });
             });
 
+        if info.role_label == "Host" && self.host_nat_mode == HostNatMode::UserspaceNat {
+            let snap = self.nat_stats.unwrap_or_default();
+            ui.add_space(6.0);
+            egui::Frame::none()
+                .fill(INSET_BG)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                .rounding(egui::Rounding::same(8.0_f32))
+                .inner_margin(egui::Margin::symmetric(12.0_f32, 8.0_f32))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Active Flows: TCP {} · UDP {}",
+                            snap.active_tcp_flows, snap.active_udp_flows
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(TEXT_BODY),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Traffic: ↓ {} · ↑ {}  (Retransmits: {})",
+                            format_bytes(snap.rx_bytes),
+                            format_bytes(snap.tx_bytes),
+                            snap.tcp_retransmits
+                        ))
+                        .monospace()
+                        .size(12.0)
+                        .color(TEAL_TOKEN),
+                    );
+                });
+        }
+
         ui.add_space(14.0);
         let w = ui.available_width();
         if Self::solid_red_button(ui, "Disconnect", w, 44.0).clicked() {
@@ -1166,22 +1233,46 @@ impl TinyVpnApp {
                     .inner_margin(egui::Margin::same(10.0_f32))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.checkbox(
-                            &mut self.host_enable_nat,
-                            egui::RichText::new("Share internet access (Windows NAT)")
-                                .size(13.0)
+                        ui.label(
+                            egui::RichText::new("Host NAT Mode")
+                                .size(12.5)
+                                .strong()
                                 .color(TEXT_BODY),
                         );
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "Uncheck for direct tunnel-only mode (10.13.13.x) if Windows NAT/ICS is blocked on this PC.",
-                                )
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                            )
-                            .wrap(),
-                        );
+                        ui.add_space(2.0);
+                        for (mode, title, subtitle) in [
+                            (
+                                HostNatMode::UserspaceNat,
+                                "Userspace NAT (Recommended)",
+                                "Pure-Rust TCP/UDP NAT · No WinNAT or ICS needed",
+                            ),
+                            (
+                                HostNatMode::KernelNat,
+                                "Windows Kernel NAT (Legacy)",
+                                "Wintun + WinNAT / ICS",
+                            ),
+                            (
+                                HostNatMode::TunnelOnly,
+                                "Tunnel Only",
+                                "Private 10.13.13.x tunnel · No internet sharing",
+                            ),
+                        ] {
+                            ui.radio_value(
+                                &mut self.host_nat_mode,
+                                mode,
+                                egui::RichText::new(title).size(13.0).color(TEXT_HEADING),
+                            );
+                            ui.indent(format!("nat_hint_{title}"), |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(subtitle)
+                                            .size(11.5)
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                        }
                     });
 
                 ui.add_space(8.0);
@@ -1543,6 +1634,9 @@ impl eframe::App for TinyVpnApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         if !self.is_idle() {
+            if let Some(cancel) = &self.session_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
             routing::request_shutdown();
             self.answer_tx.take();
             if let Some(handle) = self.worker_handle.take() {
@@ -1583,7 +1677,14 @@ fn main() -> eframe::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_token;
+    use super::{format_bytes, sanitize_token};
+
+    #[test]
+    fn format_bytes_human_readable() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.00 MB");
+    }
 
     #[test]
     fn sanitize_token_strips_cli_prefix_and_whitespace() {

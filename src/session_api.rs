@@ -3,14 +3,24 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::{
-    client, config, crypto, dns, firewall, invite, p2p, protocol, rendezvous, routing, server,
-    stun, transport, tun,
+    client, config, crypto, dns, firewall, invite, nat, p2p, protocol, rendezvous, routing,
+    server, stun, transport, tun,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HostNatMode {
+    #[default]
+    UserspaceNat,
+    KernelNat,
+    TunnelOnly,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionState {
@@ -58,6 +68,7 @@ pub enum SessionEvent {
         tunnel_ip: String,
         mode: String,
     },
+    NatStats(nat::NatStatsSnapshot),
     Stopped(Option<String>),
 }
 
@@ -273,7 +284,8 @@ fn format_ipv4_octets(ip: [u8; 4]) -> String {
 fn run_p2p_host_inner(
     tx: &Sender<SessionEvent>,
     answer_rx: &Receiver<String>,
-    enable_nat: bool,
+    nat_mode: HostNatMode,
+    cancel: Arc<AtomicBool>,
 ) -> io::Result<()> {
     routing::reset_shutdown_flag();
     routing::install_shutdown_handler();
@@ -348,7 +360,7 @@ fn run_p2p_host_inner(
 
     let mut last_keepalive = Instant::now();
     let answer = loop {
-        if routing::shutdown_requested() {
+        if routing::shutdown_requested() || cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "shutdown requested",
@@ -414,8 +426,46 @@ fn run_p2p_host_inner(
     let (address_plan, tunnel_config) = default_host_topology();
     let auth_server =
         server::wait_for_client_and_authenticate_tunnel(tunnel_socket, psk, tunnel_config)?;
+
+    if nat_mode == HostNatMode::UserspaceNat {
+        emit_log(
+            tx,
+            "Host backend: Userspace NAT (zero Wintun / zero WinNAT — ICMP + UDP + TCP active).",
+        );
+        let nat_config = nat::NatConfig {
+            gateway_ip: Ipv4Addr::from(tunnel_config.server_ip),
+            client_ip: Ipv4Addr::from(tunnel_config.client_ip),
+            mtu: tunnel_config.mtu,
+            allow_private_lan: false,
+        };
+        emit_state(tx, SessionState::Connected);
+        let _ = tx.send(SessionEvent::Connected {
+            peer_addr,
+            tunnel_ip: format_ipv4_octets(tunnel_config.server_ip),
+            mode: "Direct P2P (Userspace NAT)".to_string(),
+        });
+        let stats_tx = tx.clone();
+        let stats_cb: Box<dyn FnMut(nat::NatStatsSnapshot) + Send> = Box::new(move |snap| {
+            let _ = stats_tx.send(SessionEvent::NatStats(snap));
+        });
+        nat::driver::run_userspace_host_session(
+            &auth_server.tunnel,
+            &auth_server.ciphers.client_to_server,
+            &auth_server.ciphers.server_to_client,
+            nat_config,
+            Some(cancel),
+            Some(stats_cb),
+            |msg| emit_log(tx, msg),
+        )?;
+        return Ok(());
+    }
+
+    let enable_nat = nat_mode == HostNatMode::KernelNat;
     if !enable_nat {
-        emit_log(tx, "NAT disabled: starting host in direct tunnel-only mode (10.13.13.x).");
+        emit_log(
+            tx,
+            "NAT disabled: starting host in direct tunnel-only mode (10.13.13.x).",
+        );
     }
     let (tun_device, _routing_guard) =
         setup_host_tun_and_nat(&address_plan, tunnel_config, enable_nat)?;
@@ -424,7 +474,11 @@ fn run_p2p_host_inner(
     let _ = tx.send(SessionEvent::Connected {
         peer_addr,
         tunnel_ip: format_ipv4_octets(tunnel_config.server_ip),
-        mode: "Direct P2P".to_string(),
+        mode: if enable_nat {
+            "Direct P2P (Kernel NAT)".to_string()
+        } else {
+            "Direct P2P (Tunnel Only)".to_string()
+        },
     });
     emit_log(
         tx,
@@ -442,12 +496,13 @@ fn run_p2p_host_inner(
 /// All RAII guards (firewall, NAT, Wintun, keepalive) are dropped before
 /// emitting `SessionEvent::Stopped`.
 pub fn spawn_p2p_host(
-    enable_nat: bool,
+    nat_mode: HostNatMode,
+    cancel: Arc<AtomicBool>,
     event_tx: Sender<SessionEvent>,
     answer_rx: Receiver<String>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        let res = run_p2p_host_inner(&event_tx, &answer_rx, enable_nat);
+        let res = run_p2p_host_inner(&event_tx, &answer_rx, nat_mode, cancel);
         emit_state(&event_tx, SessionState::Idle);
         match res {
             Ok(()) => {

@@ -212,6 +212,8 @@ fn finish_tunnel_host(
             &auth_server.ciphers.client_to_server,
             &auth_server.ciphers.server_to_client,
             nat_config,
+            None,
+            None,
             |msg| println!("[nat] {msg}"),
         )?;
         return Ok(());
@@ -573,6 +575,8 @@ fn run_host(program: &str, args: &[String]) -> std::io::Result<()> {
             &c2s,
             &s2c,
             nat_config,
+            None,
+            None,
             |msg| println!("[nat] {msg}"),
         )?;
         return Ok(());

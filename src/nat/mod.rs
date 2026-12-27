@@ -45,6 +45,8 @@ impl Default for NatConfig {
 pub struct NatStats {
     pub rx_packets: AtomicU64,
     pub tx_packets: AtomicU64,
+    pub rx_bytes: AtomicU64,
+    pub tx_bytes: AtomicU64,
     pub icmp_replies: AtomicU64,
     pub dropped_policy: AtomicU64,
     pub dropped_malformed: AtomicU64,
@@ -73,6 +75,8 @@ pub struct NatStats {
 pub struct NatStatsSnapshot {
     pub rx_packets: u64,
     pub tx_packets: u64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
     pub icmp_replies: u64,
     pub dropped_policy: u64,
     pub dropped_malformed: u64,
@@ -102,6 +106,8 @@ impl NatStats {
         NatStatsSnapshot {
             rx_packets: self.rx_packets.load(Ordering::Relaxed),
             tx_packets: self.tx_packets.load(Ordering::Relaxed),
+            rx_bytes: self.rx_bytes.load(Ordering::Relaxed),
+            tx_bytes: self.tx_bytes.load(Ordering::Relaxed),
             icmp_replies: self.icmp_replies.load(Ordering::Relaxed),
             dropped_policy: self.dropped_policy.load(Ordering::Relaxed),
             dropped_malformed: self.dropped_malformed.load(Ordering::Relaxed),
@@ -187,6 +193,9 @@ impl NatEngine {
             }
         };
         self.stats.rx_packets.fetch_add(1, Ordering::Relaxed);
+        self.stats
+            .rx_bytes
+            .fetch_add(raw_ipv4.len() as u64, Ordering::Relaxed);
 
         match self.policy.classify_destination(ip.dst) {
             PacketAction::LocalGateway => {
@@ -195,6 +204,9 @@ impl NatEngine {
                     if let Some(reply) = icmp::handle_local_icmp(&ip, ip_id) {
                         self.stats.icmp_replies.fetch_add(1, Ordering::Relaxed);
                         self.stats.tx_packets.fetch_add(1, Ordering::Relaxed);
+                        self.stats
+                            .tx_bytes
+                            .fetch_add(reply.len() as u64, Ordering::Relaxed);
                         return vec![reply];
                     }
                 }
@@ -290,8 +302,11 @@ impl NatEngine {
                         }
                         if !res.outbound_packets.is_empty() {
                             let n = res.outbound_packets.len() as u64;
+                            let bytes: u64 =
+                                res.outbound_packets.iter().map(|p| p.len() as u64).sum();
                             self.stats.tcp_rx_packets.fetch_add(n, Ordering::Relaxed);
                             self.stats.tx_packets.fetch_add(n, Ordering::Relaxed);
+                            self.stats.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
                         }
                         self.stats
                             .active_tcp_flows
@@ -380,6 +395,10 @@ impl NatEngine {
         }
 
         replies.extend(tcp_replies);
+        if !replies.is_empty() {
+            let bytes: u64 = replies.iter().map(|p| p.len() as u64).sum();
+            self.stats.tx_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
 
         if now.saturating_duration_since(self.last_evict) >= EVICT_INTERVAL {
             let evicted = self.udp.evict_expired(now);
